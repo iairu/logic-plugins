@@ -988,7 +988,7 @@ private:
     }
     bestScore = 1.0e30f;
     int fine = best;
-    for (int k = std::max(kMinOffset, best - 3); k <= best + 3; ++k) {
+    for (int k = std::max((int)kMinOffset, best - 3); k <= best + 3; ++k) {
       const float s = difference(k, 2);
       if (s < bestScore) {
         bestScore = s;

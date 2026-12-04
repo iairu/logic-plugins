@@ -248,8 +248,12 @@ class AIVDemoParameters {
     }
 
     private func syncParametersToKernel() {
-        for param in parameterTree.allParameters {
-            kernelAdapter.setParameter(param, value: param.value)
+        // Push the table's defaults explicitly: once the value provider is
+        // installed, reading a parameter returns the kernel's own value.
+        for spec in AIVDemoParameters.specs {
+            if let parameter = byAddress[spec.address.rawValue] {
+                kernelAdapter.setParameter(parameter, value: spec.defaultValue)
+            }
         }
     }
 

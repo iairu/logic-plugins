@@ -163,6 +163,8 @@ public class AudioUnitViewModel: ObservableObject {
     private var paramTree: AUParameterTree?
     private weak var audioUnit: AIVDemo?
     private var meterTimer: Timer?
+    private var eqCache: [Double] = []
+    private var eqCacheSettings: [Double] = []
 
     public init() {
         for (address, path) in AudioUnitViewModel.doublePaths {
@@ -271,7 +273,16 @@ public class AudioUnitViewModel: ObservableObject {
         guard let audioUnit = audioUnit else {
             return [Double](repeating: 0, count: frequencies.count)
         }
-        return audioUnit.magnitudes(forFrequencies: frequencies)
+        // The meters redraw the views 30 times a second; only ask the kernel
+        // again when an equaliser setting has actually changed.
+        let settings = [eqLowCut, eq1Freq, eq1Gain, eq1Q, eq2Freq, eq2Gain, eq2Q,
+                        eq3Freq, eq3Gain, eq3Q, cutoff, resonance]
+        if settings == eqCacheSettings && eqCache.count == frequencies.count {
+            return eqCache
+        }
+        eqCache = audioUnit.magnitudes(forFrequencies: frequencies)
+        eqCacheSettings = settings
+        return eqCache
     }
 
     // MARK: - Meters

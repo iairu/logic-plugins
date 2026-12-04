@@ -189,7 +189,14 @@ public class AIVDemo: AUAudioUnit {
     /// Logic's plug-in power button: a click-free, latency-matched bypass.
     public override var shouldBypassEffect: Bool {
         get { return kernelAdapter.bypassed }
-        set { kernelAdapter.bypassed = newValue }
+        set {
+            // Through the parameter tree, so the Bypass switch in the UI follows.
+            if let parameter = parameters.parameter(.bypass) {
+                parameter.value = newValue ? 1 : 0
+            } else {
+                kernelAdapter.bypassed = newValue
+            }
+        }
     }
 
     /// Called by the host on transport jumps: clear all audio history.
