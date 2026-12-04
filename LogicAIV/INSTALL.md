@@ -2,7 +2,7 @@
 
 ## Requirements
 - macOS 12.0 or later
-- Logic Pro X (or any AUv3 compatible host like GarageBand, Reaper)
+- Logic Pro (other AUv3 hosts such as GarageBand also work)
 
 ## Installation Steps
 1. **Download**: Download the `AIV.app.zip` from the [Releases Page](../../releases).
@@ -12,10 +12,11 @@
 4. **Logic Pro**:
    - Open Logic Pro.
    - Logic should automatically scan and validate the new plugin.
-   - If not found, go to **Logic Pro > Settings > Plug-in Manager**, locate "Demo" -> "AIV", and ensure it is checked/validated.
+   - If not found, go to **Logic Pro > Settings > Plug-in Manager**, locate "iairu" -> "AIVAlpha", and ensure it is checked/validated.
 5. **Usage**:
    - In a Logic Pro Audio Track, go to the Audio FX slot.
-   - Navigate to **Audio Units > Demo > AIV**.
+   - Navigate to **Audio Units > iairu > AIVAlpha**.
+   - Every module starts switched off; turn on what you need or pick one of the factory presets (Prominent, Bright, Warm) from the plug-in header.
 
 ## Troubleshooting
 - **"App is damaged"**: Run `xattr -cr /Applications/AIV.app` in Terminal if macOS blocks it due to quarantine.

@@ -26,22 +26,23 @@ DSP code.
   // properties.
   AIVDSPKernel _kernel;
   BufferedInputBus _inputBus;
+  // Planar scratch space for hosts that hand over an interleaved output
+  // buffer. Allocated in allocateRenderResources, never on the render thread.
+  std::vector<float> _scratch[2];
 }
 
 - (instancetype)init {
-
   if (self = [super init]) {
     AVAudioFormat *format =
         [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100
                                                        channels:2];
-    // Create a DSP kernel to handle the signal processing.
-    _kernel.initialize(format.channelCount, format.channelCount,
-                       format.sampleRate);
-    _kernel.setParameter(AIVParameterAddressGain, 0.5);
+    // The kernel starts out with its own defaults; the parameter tree pushes
+    // the real values in right after it has been created.
+    _kernel.initialize((int)format.channelCount, format.sampleRate);
 
-    // Create the input and output busses.
-    _inputBus.init(format, 8);
+    _inputBus.init(format, 2);
     _outputBus = [[AUAudioUnitBus alloc] initWithFormat:format error:nil];
+    _outputBus.maximumChannelCount = 2;
   }
   return self;
 }
@@ -52,19 +53,16 @@ DSP code.
 
 - (NSArray<NSNumber *> *)magnitudesForFrequencies:
     (NSArray<NSNumber *> *)frequencies {
-  // Legacy visualization support - specific to the old EQ.
-  // For now we will return empty or simple passthrough, as visualizer needs to
-  // be rewritten for multi-band. Ideally we would query the specific EQ bands
-  // from the kernel if accessible.
-
-  // Placeholder to prevent crash but logic needs update for 3-band EQ
   NSMutableArray<NSNumber *> *magnitudes =
       [NSMutableArray arrayWithCapacity:frequencies.count];
-  for (NSNumber *number in frequencies) {
-    // Return unity gain (1.0) for now as visualizer connection is TODO
-    [magnitudes addObject:@(1.0)];
+  for (NSNumber *frequency in frequencies) {
+    [magnitudes addObject:@(_kernel.eqMagnitudeDb(frequency.doubleValue))];
   }
-  return [NSArray arrayWithArray:magnitudes];
+  return magnitudes;
+}
+
+- (float)meterValue:(AIVMeter)meter {
+  return _kernel.meter((int)meter);
 }
 
 - (void)setParameter:(AUParameter *)parameter value:(AUValue)value {
@@ -73,6 +71,23 @@ DSP code.
 
 - (AUValue)valueForParameter:(AUParameter *)parameter {
   return _kernel.getParameter(parameter.address);
+}
+
+- (NSTimeInterval)latency {
+  const double sampleRate = self.outputBus.format.sampleRate;
+  return sampleRate > 0.0 ? _kernel.latencySamples() / sampleRate : 0.0;
+}
+
+- (NSTimeInterval)tailTime {
+  return _kernel.tailSeconds();
+}
+
+- (BOOL)bypassed {
+  return _kernel.isBypassed();
+}
+
+- (void)setBypassed:(BOOL)bypassed {
+  _kernel.setBypass(bypassed);
 }
 
 - (AUAudioFrameCount)maximumFramesToRender {
@@ -85,13 +100,20 @@ DSP code.
 
 - (void)allocateRenderResources {
   _inputBus.allocateRenderResources(self.maximumFramesToRender);
-  _kernel.initialize(self.outputBus.format.channelCount,
-                     self.outputBus.format.channelCount,
+  for (auto &channel : _scratch) {
+    channel.assign(self.maximumFramesToRender, 0.0f);
+  }
+  _kernel.initialize((int)self.outputBus.format.channelCount,
                      self.outputBus.format.sampleRate);
 }
 
 - (void)deallocateRenderResources {
   _inputBus.deallocateRenderResources();
+}
+
+- (void)reset {
+  // Picked up by the render thread at the start of its next cycle.
+  _kernel.reset();
 }
 
 #pragma mark - AUAudioUnit (AUAudioUnitImplementation)
@@ -103,9 +125,9 @@ DSP code.
    Capture in locals to avoid ObjC member lookups. If "self" is captured in
    render, we're doing it wrong.
    */
-  // Specify captured objects are mutable.
-  __block AIVDSPKernel *state = &_kernel;
-  __block BufferedInputBus *input = &_inputBus;
+  AIVDSPKernel *state = &_kernel;
+  BufferedInputBus *input = &_inputBus;
+  std::vector<float> *scratch = _scratch;
 
   return ^AUAudioUnitStatus(
       AudioUnitRenderActionFlags *actionFlags, const AudioTimeStamp *timestamp,
@@ -120,71 +142,58 @@ DSP code.
 
     AUAudioUnitStatus err =
         input->pullInput(&pullFlags, timestamp, frameCount, 0, pullInputBlock);
-
-    if (err != 0) {
+    if (err != noErr) {
       return err;
     }
 
-    AudioBufferList *inAudioBufferList = input->mutableAudioBufferList;
+    AudioBufferList *inList = input->mutableAudioBufferList;
+    AudioBufferList *outList = outputData;
 
-    AudioBufferList *outAudioBufferList = outputData;
-    if (outAudioBufferList->mBuffers[0].mData == nullptr) {
-      for (UInt32 i = 0; i < outAudioBufferList->mNumberBuffers; ++i) {
-        outAudioBufferList->mBuffers[i].mData =
-            inAudioBufferList->mBuffers[i].mData;
+    // The standard format is planar: one buffer per channel.
+    const int channels = std::min<int>((int)inList->mNumberBuffers, 2);
+    if (channels < 1) {
+      return kAudioUnitErr_FormatNotSupported;
+    }
+
+    // A host may pass null output pointers and expect in-place processing.
+    if (outList->mBuffers[0].mData == nullptr) {
+      for (UInt32 i = 0;
+           i < outList->mNumberBuffers && i < inList->mNumberBuffers; ++i) {
+        outList->mBuffers[i].mData = inList->mBuffers[i].mData;
       }
     }
 
-    // Process Events
-    const AURenderEvent *event = realtimeEventListHead;
-    while (event != nullptr) {
-      state->handleOneEvent(timestamp->mSampleTime, event);
-      event = event->head.next;
+    const bool interleavedOut = outList->mNumberBuffers == 1 &&
+                                outList->mBuffers[0].mNumberChannels == 2 &&
+                                channels == 2;
+
+    float *in[2] = {nullptr, nullptr};
+    float *out[2] = {nullptr, nullptr};
+    for (int c = 0; c < channels; ++c) {
+      in[c] = (float *)inList->mBuffers[c].mData;
+      if (interleavedOut) {
+        out[c] = scratch[c].data();
+      } else if (c < (int)outList->mNumberBuffers) {
+        out[c] = (float *)outList->mBuffers[c].mData;
+      }
     }
-
-    // Bridge AudioBufferList to std::vector or raw pointers for C++ kernel
-    int inputChannelCount =
-        inAudioBufferList
-            ->mNumberBuffers; // Should be 2 (Planar) via BufferedBus
-    int outputBufferCount = outAudioBufferList->mNumberBuffers;
-
-    float *inputChannels[inputChannelCount];
-    float *outputChannels[2]; // Max 2 channels for this plugin
-
-    for (int i = 0; i < inputChannelCount; ++i) {
-      inputChannels[i] = (float *)inAudioBufferList->mBuffers[i].mData;
-    }
-
-    bool outputIsInterleaved =
-        (outputBufferCount == 1 &&
-         outAudioBufferList->mBuffers[0].mNumberChannels == 2);
-
-    // Assign Output Pointers
-    if (outputIsInterleaved) {
-      // Use scratch planar buffers from Kernel
-      outputChannels[0] = state->getScratchPointer(0);
-      outputChannels[1] = state->getScratchPointer(1);
-    } else {
-      // Standard Planar
-      for (int i = 0; i < outputBufferCount; ++i) {
-        outputChannels[i] = (float *)outAudioBufferList->mBuffers[i].mData;
+    for (int c = 0; c < channels; ++c) {
+      if (in[c] == nullptr || out[c] == nullptr) {
+        return kAudioUnitErr_FormatNotSupported;
       }
     }
 
-    // Process (Planar inputs -> Planar outputs (scratch or direct))
-    state->process(inputChannels, outputChannels, timestamp->mSampleTime,
-                   frameCount,
-                   inputChannelCount); // Use input channel count (2)
+    // Parameter events are applied at their sample position inside the block.
+    state->processWithEvents(in, out, (AUEventSampleTime)timestamp->mSampleTime,
+                             frameCount, channels, realtimeEventListHead);
 
-    // Handle Interleaved Output (mix planar scratch back to interleaved output)
-    if (outputIsInterleaved) {
-      float *interleavedOut = (float *)outAudioBufferList->mBuffers[0].mData;
-      float *l = outputChannels[0];
-      float *r = outputChannels[1];
-
-      for (int i = 0; i < frameCount; ++i) {
-        interleavedOut[2 * i] = l[i];
-        interleavedOut[2 * i + 1] = r[i];
+    if (interleavedOut) {
+      float *dst = (float *)outList->mBuffers[0].mData;
+      const float *l = out[0];
+      const float *r = out[1];
+      for (AVAudioFrameCount i = 0; i < frameCount; ++i) {
+        dst[2 * i] = l[i];
+        dst[2 * i + 1] = r[i];
       }
     }
 

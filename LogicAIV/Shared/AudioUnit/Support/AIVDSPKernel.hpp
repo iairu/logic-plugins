@@ -1,842 +1,554 @@
 //
 //  AIVDSPKernel.hpp
-//  AIVExtension
+//  AIV Vocal Chain
 //
-//  Created by Ondrej Špánik on 02/02/2026.
+//  The render-thread side of the Audio Unit: owns the modules, moves parameter
+//  values from the UI/host threads to the render thread, and runs the chain.
+//
+//  Signal flow
+//  -----------
+//    in -> Preamp (trim, polarity, colour)
+//       -> Noise Gate -> Auto Level -> Pitch -> De-Esser -> EQ
+//       -> FET Compressor -> Saturator -> Delay -> Reverb
+//       -> True-Peak Limiter -> Output gain -> out
+//
+//  Threading
+//  ---------
+//  `setParameter` / `getParameter` may be called from any thread: they only
+//  touch atomics. The render thread picks changes up at the start of a block
+//  (and at each scheduled automation event) and is the only thread that ever
+//  touches the modules. `initialize` allocates and must not run while
+//  rendering; the host guarantees that.
 //
 
 #pragma once
 
 #import <AudioToolbox/AudioToolbox.h>
-#import <algorithm>
-#import <vector>
 
-#import <algorithm>
-#import <cmath>
-#import <vector>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 
 #import "AIVDSPClasses.hpp"
 #import "AIVDSPKernelAdapter.h"
 
-/*
- AIVDSPKernel
- As a non-ObjC class, this is safe to use from render thread.
- */
 class AIVDSPKernel {
 public:
-  void initialize(int inputChannelCount, int outputChannelCount,
-                  double inSampleRate) {
-    mSampleRate = inSampleRate;
-    mChannelCount = inputChannelCount;
+  AIVDSPKernel() {
+    for (auto &p : mParam)
+      p.store(0.0f, std::memory_order_relaxed);
+    for (auto &m : mMeter)
+      m.store(0.0f, std::memory_order_relaxed);
 
-    // Resize DSP modules for each channel
-    mAutoLevel.resize(mChannelCount);
-    mGate.resize(mChannelCount);
-    mPitch.resize(mChannelCount);
-    mDeesser.resize(mChannelCount);
-    mSafetyHPF.resize(mChannelCount);
-    mHPF.resize(mChannelCount);
-    mLowMidCut.resize(mChannelCount);
-    // mEQBand3 remains Biquad HighShelf
-    mEQBand3.resize(mChannelCount);
-    mLPF.resize(mChannelCount);
-    mCompressor.resize(mChannelCount);
-    mSaturator.resize(mChannelCount);
-    mDelay.resize(mChannelCount);
-    mReverb.resize(mChannelCount);
-    mOversampler.resize(mChannelCount);
-    mLimiter.resize(mChannelCount);
-    mNormalizer.resize(mChannelCount); // Add Normalizer
-
-    for (auto &os : mOversampler)
-      os.initialize();
-
-    updatePreamp();
-    updateAutoLevel();
-    updateGate();
-    updatePitch();
-    updateDeesser();
-    updateEQ();
-    updateFilter();
-    updateComp();
-    updateDelay();
-    updateReverb();
-    updateLimiter();
-
-    // Resize scratch buffer for Interleaved handling (Stereo)
-    // Max frames typically 1024, but allow for host resizing
-    mScratchBuffer.resize(mMaxFramesToRender * 2);
+    // Defaults. Keep in sync with AIVDemoParameters.swift.
+    set(AIVParameterAddressGain, 1.0f);
+    set(AIVParameterAddressInputGain, 0.0f);
+    set(AIVParameterAddressSaturation, 0.0f);
+    set(AIVParameterAddressPitchAmount, 50.0f);
+    set(AIVParameterAddressPitchSpeed, 20.0f);
+    set(AIVParameterAddressEQLowCutFreq, 80.0f);
+    set(AIVParameterAddressEQBand1Freq, 120.0f);
+    set(AIVParameterAddressEQBand1Q, 0.707f);
+    set(AIVParameterAddressEQBand2Freq, 1000.0f);
+    set(AIVParameterAddressEQBand2Q, 0.707f);
+    set(AIVParameterAddressEQBand3Freq, 8000.0f);
+    set(AIVParameterAddressEQBand3Q, 0.707f);
+    set(AIVParameterAddressCutoff, 20000.0f);
+    set(AIVParameterAddressCompThresh, 0.0f);
+    set(AIVParameterAddressCompRatio, 4.0f);
+    set(AIVParameterAddressCompAttack, 10.0f);
+    set(AIVParameterAddressCompRelease, 100.0f);
+    set(AIVParameterAddressSatDrive, 25.0f);
+    set(AIVParameterAddressDelayTime, 0.25f);
+    set(AIVParameterAddressDelayFeedback, 25.0f);
+    set(AIVParameterAddressDelayMix, 15.0f);
+    set(AIVParameterAddressReverbSize, 50.0f);
+    set(AIVParameterAddressReverbDamp, 50.0f);
+    set(AIVParameterAddressReverbMix, 20.0f);
+    set(AIVParameterAddressAutoLevelTarget, -18.0f);
+    set(AIVParameterAddressAutoLevelRange, 12.0f);
+    set(AIVParameterAddressAutoLevelSpeed, 50.0f);
+    set(AIVParameterAddressDeesserThresh, -30.0f);
+    set(AIVParameterAddressDeesserFreq, 6000.0f);
+    set(AIVParameterAddressDeesserRatio, 5.0f);
+    set(AIVParameterAddressDeesserRange, -8.0f);
+    set(AIVParameterAddressGateThresh, -45.0f);
+    set(AIVParameterAddressGateRange, -20.0f);
+    set(AIVParameterAddressGateAttack, 1.0f);
+    set(AIVParameterAddressGateHold, 150.0f);
+    set(AIVParameterAddressGateRelease, 300.0f);
+    set(AIVParameterAddressGateHysteresis, 6.0f);
+    set(AIVParameterAddressLimiterCeiling, -1.0f);
+    set(AIVParameterAddressLimiterLookahead, 2.0f);
+    set(AIVParameterAddressSmartEnable, 1.0f);
   }
 
-  float *getScratchPointer(int channel) {
-    if (channel < 0 || channel > 1)
-      return nullptr;
-    return mScratchBuffer.data() + (channel * mMaxFramesToRender);
+  // MARK: - Lifecycle (not on the render thread)
+
+  void initialize(int channelCount, double sampleRate) {
+    mSampleRate = sampleRate > 1000.0 ? sampleRate : 44100.0;
+    mChannelCount = std::max(1, channelCount);
+
+    mPreamp.prepare(mSampleRate);
+    mGate.prepare(mSampleRate);
+    mAutoLevel.prepare(mSampleRate);
+    mPitch.prepare(mSampleRate);
+    mDeesser.prepare(mSampleRate);
+    mEQ.prepare(mSampleRate);
+    mCompressor.prepare(mSampleRate);
+    mSaturator.prepare(mSampleRate);
+    mDelay.prepare(mSampleRate);
+    mReverb.prepare(mSampleRate);
+    mLimiter.prepare(mSampleRate);
+
+    const int maxLatency =
+        kFixedLatency +
+        (int)(aiv::TruePeakLimiter::kMaxLookaheadMs * 0.001 * mSampleRate) + 64;
+    for (auto &d : mDryDelay)
+      d.prepare(maxLatency);
+    mOutputGain.prepare(20.0, mSampleRate);
+    mBypassFade.prepare(10.0, mSampleRate);
+    mMeterRelease = aiv::timeCoef(300.0, mSampleRate / kMeterInterval);
+
+    // Start from the current parameter values with nothing mid-fade.
+    for (int i = 0; i < kSlots; ++i)
+      mLive[i] = mParam[i].load(std::memory_order_relaxed);
+    pushParameters();
+    snapParameters();
+    mInitialized = true;
   }
 
-  void deInitialize() {}
+  /// Clears all audio history (the host calls this on transport jumps).
+  void reset() { mResetRequested.store(true, std::memory_order_release); }
 
-  // MARK: - Bypass
-  bool isBypassed() { return mBypassed; }
+  // MARK: - Parameters (any thread)
 
-  void setBypass(bool shouldBypass) { mBypassed = shouldBypass; }
-
-  // MARK: - Parameter Getter / Setter
   void setParameter(AUParameterAddress address, AUValue value) {
-    switch (address) {
-    case AIVParameterAddressGain:
-      mGain = value;
-      break;
-    case AIVParameterAddressBypass:
-      mBypassed = (value > 0.5f);
-      break;
-
-    // Preamp
-    case AIVParameterAddressInputGain:
-      mInputGainDb = value;
-      updatePreamp();
-      break;
-    case AIVParameterAddressSaturation:
-      mSaturation = value;
-      break;
-    case AIVParameterAddressPhaseInvert:
-      mPhaseInvert = (value > 0.5f);
-      break;
-
-    // Gate
-    case AIVParameterAddressGateThresh:
-      mGateThresh = value;
-      updateGate();
-      break;
-    case AIVParameterAddressGateRange:
-      mGateRange = value;
-      updateGate();
-      break;
-    case AIVParameterAddressGateAttack:
-      mGateAttack = value;
-      updateGate();
-      break;
-    case AIVParameterAddressGateHold:
-      mGateHold = value;
-      updateGate();
-      break;
-    case AIVParameterAddressGateRelease:
-      mGateRelease = value;
-      updateGate();
-      break;
-    case AIVParameterAddressGateHysteresis:
-      mGateHysteresis = value;
-      updateGate();
-      break;
-
-    // Auto Level
-    case AIVParameterAddressAutoLevelTarget:
-      mAutoLevelTarget = value;
-      updateAutoLevel();
-      break;
-    case AIVParameterAddressAutoLevelRange:
-      mAutoLevelRange = value;
-      updateAutoLevel();
-      break;
-    case AIVParameterAddressAutoLevelSpeed:
-      mAutoLevelSpeed = value;
-      updateAutoLevel();
-      break;
-
-    // Pitch
-    case AIVParameterAddressPitchAmount:
-      mPitchAmount = value;
-      updatePitch();
-      break;
-    case AIVParameterAddressPitchSpeed:
-      mPitchSpeed = value;
-      updatePitch();
-      break;
-
-    // Deesser
-    case AIVParameterAddressDeesserThresh:
-      mDeesserThresh = value;
-      updateDeesser();
-      break;
-    case AIVParameterAddressDeesserFreq:
-      mDeesserFreq = value;
-      updateDeesser();
-      break;
-    case AIVParameterAddressDeesserRatio:
-      mDeesserRatio = value;
-      updateDeesser();
-      break;
-    case AIVParameterAddressDeesserRange:
-      mDeesserRange = value;
-      updateDeesser();
-      break;
-
-    // EQ
-    case AIVParameterAddressEQBand1Freq:
-      mEQ1Freq = value;
-      updateEQ();
-      break;
-    case AIVParameterAddressEQBand1Gain:
-      mEQ1Gain = value;
-      updateEQ();
-      break;
-    case AIVParameterAddressEQBand1Q:
-      mEQ1Q = value;
-      updateEQ();
-      break;
-    case AIVParameterAddressEQBand2Freq:
-      mEQ2Freq = value;
-      updateEQ();
-      break;
-    case AIVParameterAddressEQBand2Gain:
-      mEQ2Gain = value;
-      updateEQ();
-      break;
-    case AIVParameterAddressEQBand2Q:
-      mEQ2Q = value;
-      updateEQ();
-      break;
-    case AIVParameterAddressEQBand3Freq:
-      mEQ3Freq = value;
-      updateEQ();
-      break;
-    case AIVParameterAddressEQBand3Gain:
-      mEQ3Gain = value;
-      updateEQ();
-      break;
-    case AIVParameterAddressEQBand3Q:
-      mEQ3Q = value;
-      updateEQ();
-      break;
-
-    // Filter (LPF)
-    case AIVParameterAddressCutoff:
-      mCutoff = value;
-      updateFilter();
-      break;
-    case AIVParameterAddressResonance:
-      mResonance = value;
-      updateFilter();
-      break;
-
-    // Compressor
-    case AIVParameterAddressCompThresh:
-      mCompThresh = value;
-      updateComp();
-      break;
-    case AIVParameterAddressCompRatio:
-      mCompRatio = value;
-      updateComp();
-      break;
-    case AIVParameterAddressCompAttack:
-      mCompAttack = value;
-      updateComp();
-      break;
-    case AIVParameterAddressCompRelease:
-      mCompRelease = value;
-      updateComp();
-      break;
-    case AIVParameterAddressCompMakeup:
-      mCompMakeup = value;
-      updateComp();
-      break;
-    case AIVParameterAddressCompAutoMakeup:
-      mCompAutoMakeup = (value > 0.5f);
-      updateComp();
-      break;
-
-    // Saturation
-    case AIVParameterAddressSatDrive:
-      mSatDrive = value;
-      for (auto &s : mSaturator)
-        s.setParameters(mSatDrive, mSatType, mSampleRate);
-      break;
-    case AIVParameterAddressSatType:
-      mSatType = value;
-      for (auto &s : mSaturator)
-        s.setParameters(mSatDrive, mSatType, mSampleRate);
-      break;
-
-    // Delay
-    case AIVParameterAddressDelayTime:
-      mDelayTime = value;
-      updateDelay();
-      break;
-    case AIVParameterAddressDelayFeedback:
-      mDelayFeedback = value;
-      updateDelay();
-      break;
-    case AIVParameterAddressDelayMix:
-      mDelayMix = value;
-      updateDelay();
-      break;
-
-    // Reverb
-    case AIVParameterAddressReverbSize:
-      mReverbSize = value;
-      updateReverb();
-      break;
-    case AIVParameterAddressReverbDamp:
-      mReverbDamp = value;
-      updateReverb();
-      break;
-    case AIVParameterAddressReverbMix:
-      mReverbMix = value;
-      updateReverb();
-      break;
-
-    // Limiter
-    case AIVParameterAddressLimiterCeiling:
-      mLimiterCeiling = value;
-      updateLimiter();
-      break;
-    case AIVParameterAddressLimiterLookahead:
-      mLimiterLookahead = value;
-      updateLimiter();
-      break;
-
-    // Enables
-    case AIVParameterAddressGateEnable:
-      mGateEnable = (value > 0.5f);
-      break;
-    case AIVParameterAddressDeesserEnable:
-      mDeesserEnable = (value > 0.5f);
-      break;
-    case AIVParameterAddressEQEnable:
-      mEQEnable = (value > 0.5f);
-      break;
-    case AIVParameterAddressCompEnable:
-      mCompEnable = (value > 0.5f);
-      break;
-    case AIVParameterAddressSatEnable:
-      mSatEnable = (value > 0.5f);
-      break;
-    case AIVParameterAddressDelayEnable:
-      mDelayEnable = (value > 0.5f);
-      break;
-    case AIVParameterAddressReverbEnable:
-      mReverbEnable = (value > 0.5f);
-      break;
-    case AIVParameterAddressPitchEnable:
-      mPitchEnable = (value > 0.5f);
-      break;
-    case AIVParameterAddressLimiterEnable:
-      mLimiterEnable = (value > 0.5f);
-      break;
-    }
+    if (address < (AUParameterAddress)kSlots)
+      mParam[address].store(value, std::memory_order_relaxed);
   }
 
-  AUValue getParameter(AUParameterAddress address) {
-    switch (address) {
-    case AIVParameterAddressGateEnable:
-      return (AUValue)(mGateEnable ? 1.0f : 0.0f);
-    case AIVParameterAddressDeesserEnable:
-      return (AUValue)(mDeesserEnable ? 1.0f : 0.0f);
-    case AIVParameterAddressEQEnable:
-      return (AUValue)(mEQEnable ? 1.0f : 0.0f);
-    case AIVParameterAddressCompEnable:
-      return (AUValue)(mCompEnable ? 1.0f : 0.0f);
-    case AIVParameterAddressSatEnable:
-      return (AUValue)(mSatEnable ? 1.0f : 0.0f);
-    case AIVParameterAddressDelayEnable:
-      return (AUValue)(mDelayEnable ? 1.0f : 0.0f);
-    case AIVParameterAddressReverbEnable:
-      return (AUValue)(mReverbEnable ? 1.0f : 0.0f);
-    case AIVParameterAddressPitchEnable:
-      return (AUValue)(mPitchEnable ? 1.0f : 0.0f);
-    case AIVParameterAddressLimiterEnable:
-      return (AUValue)(mLimiterEnable ? 1.0f : 0.0f);
-
-    case AIVParameterAddressGain:
-      return (AUValue)mGain;
-    case AIVParameterAddressBypass:
-      return (AUValue)(mBypassed ? 1.0f : 0.0f);
-
-    case AIVParameterAddressInputGain:
-      return mInputGainDb;
-    case AIVParameterAddressSaturation:
-      return mSaturation;
-    case AIVParameterAddressPhaseInvert:
-      return (AUValue)(mPhaseInvert ? 1.0f : 0.0f);
-
-    case AIVParameterAddressAutoLevelTarget:
-      return mAutoLevelTarget;
-    case AIVParameterAddressAutoLevelRange:
-      return mAutoLevelRange;
-    case AIVParameterAddressAutoLevelSpeed:
-      return mAutoLevelSpeed;
-
-    case AIVParameterAddressPitchAmount:
-      return mPitchAmount;
-    case AIVParameterAddressPitchSpeed:
-      return mPitchSpeed;
-
-    case AIVParameterAddressDeesserThresh:
-      return mDeesserThresh;
-    case AIVParameterAddressDeesserFreq:
-      return mDeesserFreq;
-    case AIVParameterAddressDeesserRatio:
-      return mDeesserRatio;
-    case AIVParameterAddressDeesserRange:
-      return mDeesserRange;
-
-    case AIVParameterAddressEQBand1Freq:
-      return mEQ1Freq;
-    case AIVParameterAddressEQBand1Gain:
-      return mEQ1Gain;
-    case AIVParameterAddressEQBand1Q:
-      return mEQ1Q;
-    case AIVParameterAddressEQBand2Freq:
-      return mEQ2Freq;
-    case AIVParameterAddressEQBand2Gain:
-      return mEQ2Gain;
-    case AIVParameterAddressEQBand2Q:
-      return mEQ2Q;
-    case AIVParameterAddressEQBand3Freq:
-      return mEQ3Freq;
-    case AIVParameterAddressEQBand3Gain:
-      return mEQ3Gain;
-    case AIVParameterAddressEQBand3Q:
-      return mEQ3Q;
-
-    case AIVParameterAddressCompThresh:
-      return mCompThresh;
-    case AIVParameterAddressCompRatio:
-      return mCompRatio;
-    case AIVParameterAddressCompAttack:
-      return mCompAttack;
-    case AIVParameterAddressCompRelease:
-      return mCompRelease;
-    case AIVParameterAddressCompMakeup:
-      return mCompMakeup;
-    case AIVParameterAddressCompAutoMakeup:
-      return (AUValue)(mCompAutoMakeup ? 1.0f : 0.0f);
-
-    case AIVParameterAddressGateThresh:
-      return mGateThresh;
-    case AIVParameterAddressGateRange:
-      return mGateRange;
-    case AIVParameterAddressGateAttack:
-      return mGateAttack;
-    case AIVParameterAddressGateHold:
-      return mGateHold;
-    case AIVParameterAddressGateRelease:
-      return mGateRelease;
-    case AIVParameterAddressGateHysteresis:
-      return mGateHysteresis;
-
-    case AIVParameterAddressLimiterCeiling:
-      return mLimiterCeiling;
-    case AIVParameterAddressLimiterLookahead:
-      return mLimiterLookahead;
-
-    case AIVParameterAddressSatDrive:
-      return mSatDrive;
-    case AIVParameterAddressSatType:
-      return mSatType;
-
-    case AIVParameterAddressDelayTime:
-      return mDelayTime;
-    case AIVParameterAddressDelayFeedback:
-      return mDelayFeedback;
-    case AIVParameterAddressDelayMix:
-      return mDelayMix;
-
-    case AIVParameterAddressReverbSize:
-      return mReverbSize;
-    case AIVParameterAddressReverbDamp:
-      return mReverbDamp;
-    case AIVParameterAddressReverbMix:
-      return mReverbMix;
-
-    case AIVParameterAddressCutoff:
-      return mCutoff;
-    case AIVParameterAddressResonance:
-      return mResonance;
-
-    default:
-      return 0.f;
-    }
+  AUValue getParameter(AUParameterAddress address) const {
+    if (address < (AUParameterAddress)kSlots)
+      return mParam[address].load(std::memory_order_relaxed);
+    return 0.0f;
   }
 
-  // MARK: - Max Frames
+  bool isBypassed() const { return getParameter(AIVParameterAddressBypass) > 0.5f; }
+  void setBypass(bool bypass) {
+    setParameter(AIVParameterAddressBypass, bypass ? 1.0f : 0.0f);
+  }
+
   AUAudioFrameCount maximumFramesToRender() const { return mMaxFramesToRender; }
-
-  void setMaximumFramesToRender(const AUAudioFrameCount &maxFrames) {
+  void setMaximumFramesToRender(AUAudioFrameCount maxFrames) {
     mMaxFramesToRender = maxFrames;
-    mScratchBuffer.resize(mMaxFramesToRender * 2);
   }
 
-  // MARK: - Musical Context
-  void setMusicalContextBlock(AUHostMusicalContextBlock contextBlock) {
-    mMusicalContextBlock = contextBlock;
+  // MARK: - Host information (any thread)
+
+  /// Processing delay in samples. Constant for a given look-ahead setting:
+  /// switching modules on and off never changes it.
+  int latencySamples() const {
+    return kFixedLatency + lookaheadSamples() - 1 +
+           aiv::TruePeakLimiter::kDetectorDelay + aiv::TruePeakLimiter::kGuard;
   }
 
-  /**
-   MARK: - Internal Process
-   */
-  void process(float **inputBuffers, float **outputBuffers,
-               AUEventSampleTime bufferStartTime, AUAudioFrameCount frameCount,
+  /// How long the output keeps sounding after the input stops, in seconds.
+  double tailSeconds() const {
+    double tail = 0.0;
+    if (getParameter(AIVParameterAddressDelayEnable) > 0.5f) {
+      const double fb =
+          aiv::clampTo((double)getParameter(AIVParameterAddressDelayFeedback) * 0.01, 0.0, 0.95);
+      const double time = std::max(0.001, (double)getParameter(AIVParameterAddressDelayTime));
+      // Repeats until the echo has dropped by 60 dB.
+      const double repeats = fb > 0.001 ? std::log(0.001) / std::log(fb) : 1.0;
+      tail += std::min(30.0, time * std::max(1.0, repeats));
+    }
+    if (getParameter(AIVParameterAddressReverbEnable) > 0.5f) {
+      const double size =
+          aiv::clampTo((double)getParameter(AIVParameterAddressReverbSize) * 0.01, 0.0, 1.0);
+      tail += 0.3 * std::pow(20.0, size) + 0.05;
+    }
+    return tail;
+  }
+
+  /// Response of the equaliser at `frequency`, in dB (0 when the EQ is off).
+  double eqMagnitudeDb(double frequency) const {
+    if (getParameter(AIVParameterAddressEQEnable) < 0.5f)
+      return 0.0;
+    return eqSettings([this](AUParameterAddress a) { return getParameter(a); })
+        .magnitudeDb(frequency, mSampleRate);
+  }
+
+  /// Latest meter reading (see AIVMeter). Gain meters are in dB, level meters
+  /// are linear peak values.
+  float meter(int index) const {
+    if (index < 0 || index >= AIVMeterCount)
+      return 0.0f;
+    return mMeter[index].load(std::memory_order_relaxed);
+  }
+
+  // MARK: - Rendering (render thread only)
+
+  /// Renders `frameCount` frames, applying scheduled parameter events at the
+  /// exact sample they are due.
+  void processWithEvents(float *const *in, float *const *out,
+                         AUEventSampleTime startTime,
+                         AUAudioFrameCount frameCount, int channelCount,
+                         const AURenderEvent *events) {
+    AUEventSampleTime now = startTime;
+    AUAudioFrameCount done = 0;
+    const AURenderEvent *event = events;
+    float *segIn[aiv::kMaxChannels] = {nullptr, nullptr};
+    float *segOut[aiv::kMaxChannels] = {nullptr, nullptr};
+    const int nch = std::min(channelCount, aiv::kMaxChannels);
+
+    while (done < frameCount) {
+      while (event != nullptr && event->head.eventSampleTime <= now) {
+        handleOneEvent(event);
+        event = event->head.next;
+      }
+      AUAudioFrameCount n = frameCount - done;
+      if (event != nullptr) {
+        const AUEventSampleTime until = event->head.eventSampleTime - now;
+        if (until > 0 && (AUAudioFrameCount)until < n)
+          n = (AUAudioFrameCount)until;
+      }
+      for (int c = 0; c < nch; ++c) {
+        segIn[c] = in[c] ? in[c] + done : nullptr;
+        segOut[c] = out[c] ? out[c] + done : nullptr;
+      }
+      process(segIn, segOut, n, nch);
+      done += n;
+      now += n;
+    }
+    while (event != nullptr) {
+      handleOneEvent(event);
+      event = event->head.next;
+    }
+    // Channels beyond stereo pass through untouched.
+    for (int c = nch; c < channelCount; ++c)
+      if (in[c] && out[c] && in[c] != out[c])
+        std::copy_n(in[c], frameCount, out[c]);
+  }
+
+  void process(float *const *in, float *const *out, AUAudioFrameCount frameCount,
                int channelCount) {
-
-    if (mBypassed) {
-      for (int channel = 0; channel < channelCount; ++channel) {
-        if (inputBuffers[channel] && outputBuffers[channel]) {
-          std::copy_n(inputBuffers[channel], frameCount,
-                      outputBuffers[channel]);
-        }
-      }
+    const int nch = std::min(channelCount, aiv::kMaxChannels);
+    if (!mInitialized || nch < 1 || !in[0] || !out[0])
       return;
-    }
+    if (nch == 2 && (!in[1] || !out[1]))
+      return;
 
-    for (int channel = 0; channel < channelCount; ++channel) {
-      // Safety check
-      if (channel >= mPitch.size())
-        break;
-      if (!inputBuffers[channel] || !outputBuffers[channel])
-        continue;
+    aiv::ScopedNoDenormals noDenormals;
+    if (mResetRequested.exchange(false, std::memory_order_acquire))
+      resetState();
+    pullParameters();
 
-      float *in = inputBuffers[channel];
-      float *out = outputBuffers[channel];
+    const int latency = mLatency;
+    const bool gateOn = mLive[AIVParameterAddressGateEnable] > 0.5f;
+    const float voiceFloorDb =
+        gateOn ? mLive[AIVParameterAddressGateThresh] : -50.0f;
 
-      // --- CROSSNORMALIZER LOGIC ---
-      // 1. Analyze Input (Tap A)
-      // Pass the raw input buffer for analysis.
-      // Gate Status: Needed for AutoLevel link.
-      float internalGateState = mGate[channel].isOpen() ? 1.0f : 0.0f;
-      // Comp GR: potentially needed, currently unused by implementation.
+    for (AUAudioFrameCount n = 0; n < frameCount; ++n) {
+      float x[aiv::kMaxChannels] = {0.0f, 0.0f};
+      float dry[aiv::kMaxChannels] = {0.0f, 0.0f};
+      float inPeak = 0.0f;
+      for (int c = 0; c < nch; ++c) {
+        x[c] = in[c][n];
+        dry[c] = mDryDelay[c].process(x[c], latency);
+        inPeak = std::max(inPeak, std::fabs(x[c]));
+      }
+      mInPeak = std::max(mInPeak, inPeak);
 
-      mNormalizer[channel].processLogic(in, frameCount, internalGateState, 0.0f,
-                                        mSampleRate);
-
-      // 2. Retrieve & Apply Controls
-      float autoGainDB = mNormalizer[channel].getAutoLevelGain();
-      float compThreshAdj = mNormalizer[channel].getCompThresholdAdjust();
-      float mudCut = mNormalizer[channel].getMudEqCut();
-      float satScaler = mNormalizer[channel].getSatDriveScaler();
-
-      // Update Modules
-      mAutoLevel[channel].setGainOffset(autoGainDB);
-      mCompressor[channel].setThresholdOffset(compThreshAdj);
-      mSaturator[channel].setDriveScale(satScaler);
-
-      // Dynamic EQ (Mud Cut on Band 2)
-      // We need to re-calculate coefficients if they change.
-      // Checking for change would be efficient, but for now we bluntly set.
-      // Note: Recalculating Biquad coeffs per block is cheap enough over 1000
-      // blocks/sec. We assume mEQ2Gain is the *Base* gain. We add cut. Wait,
-      // mLowMidCut is vector of Biquad. We need to access mLowMidCut[channel]
-      // and set its params. But unlike others, Biquad doesn't store base
-      // params. We have mEQ2Freq, mEQ2Q, mEQ2Gain stored in members.
-      double currentQ = std::max(0.1f, std::min(mEQ2Q, 10.0f));
-      double dynamicGain = mEQ2Gain + mudCut;
-      mLowMidCut[channel].calculateCoefficients(BiquadFilter::Peaking, mEQ2Freq,
-                                                currentQ, dynamicGain,
-                                                mSampleRate * 4.0);
-
-      for (UInt32 frameIndex = 0; frameIndex < frameCount; ++frameIndex) {
-        float sample = in[frameIndex];
-
-        // --- UPSAMPLE (1 -> 4) ---
-        float osBlock[4];
-        mOversampler[channel].processUpsample(sample, osBlock);
-
-        float processedBlock[4];
-
-        // --- CORE PROCESS LOOP (4x) ---
-        for (int k = 0; k < 4; ++k) {
-          float s = osBlock[k];
-
-          // 0. Preamp & Saturation (Step 1.1) - Now running at 4x
-          /*
-           Physics: y = tanh(k * x) / tanh(k)
-           Ideally Preamp saturation benefits most from OS.
-           */
-          float inputSample = s;
-
-          // --- SAFETY PAD (CrossNormalizer) ---
-          // Pre-attenuate signals > -3dBFS to roughly -6dBFS before saturator
-          // This is a dynamic input pad.
-          // Note: In strict implementation, this should be smoothed.
-          // The Normalizer's getter returns a smoothed value.
-          float safetyPad = mNormalizer[channel].getSafetyPad();
-          inputSample *= safetyPad;
-
-          float linearSample = inputSample * mInputGainLin;
-
-          float k_val = (mInputGainLin < 0.01f) ? 0.01f : mInputGainLin;
-          float wetSample = std::tanh(k_val * inputSample) / std::tanh(k_val);
-
-          float drySample = linearSample;
-          float mix = mSaturation / 100.0f;
-          s = (1.0f - mix) * drySample + mix * wetSample;
-
-          // Phase Invert
-          if (mPhaseInvert) {
-            s = -s;
-          }
-
-          // 0b. Noise Gate
-          if (mGateEnable)
-            s = mGate[channel].process(s);
-
-          // 1. Auto Level
-          s = mAutoLevel[channel].process(s);
-
-          // 2. Pitch
-          if (mPitchEnable)
-            s = mPitch[channel].process(s);
-
-          // 2. Deesser
-          if (mDeesserEnable)
-            s = mDeesser[channel].process(s);
-
-          // 3. EQ
-          if (mEQEnable) {
-            s = mSafetyHPF[channel].process(s);
-            s = mHPF[channel].process(s);
-            s = mLowMidCut[channel].process(s);
-            // s = mLowMidCut[channel].process(s); // REMOVED DUPLICATE
-            s = mEQBand3[channel].process(s);
-            s = mLPF[channel].process(s);
-          }
-
-          // 3. Compressor (FET / AIV 76)
-          if (mCompEnable)
-            s = mCompressor[channel].process(s);
-
-          // 4. Saturator (Module)
-          if (mSatEnable)
-            s = mSaturator[channel].process(s);
-
-          processedBlock[k] = s;
+      if (!mBypassFade.full()) {
+        // Leaving a full bypass: the chain has not seen audio for a while, so
+        // clear it and let it run unheard until every delay line and
+        // detector is primed. Only then cross-fade it in.
+        if (mChainStale) {
+          mChainStale = false;
+          resetModules();
+          mWarmup = latency + (int)(0.05 * mSampleRate);
         }
+        float bypass = 1.0f;
+        if (mWarmup > 0)
+          --mWarmup;
+        else
+          bypass = mBypassFade.next();
+        mPreamp.process(x, nch);
+        mGate.process(x, nch);
+        mAutoLevel.process(x, nch, mGate.isOpen(), voiceFloorDb);
+        mPitch.process(x, nch);
+        mDeesser.process(x, nch);
+        mEQ.process(x, nch);
+        mCompressor.process(x, nch);
+        mSaturator.process(x, nch);
+        mDelay.process(x, nch);
+        mReverb.process(x, nch);
+        mLimiter.process(x, nch);
 
-        // --- DOWNSAMPLE (4 -> 1) ---
-        sample = mOversampler[channel].processDownsample(processedBlock);
+        const float gain = mOutputGain.next();
+        for (int c = 0; c < nch; ++c)
+          x[c] = x[c] * gain + bypass * (dry[c] - x[c] * gain);
+      } else {
+        // Fully bypassed: the delayed input, sample-aligned with the wet path.
+        mChainStale = true;
+        for (int c = 0; c < nch; ++c)
+          x[c] = dry[c];
+      }
 
-        // --- POST PROCESS (1x) ---
+      float outPeak = 0.0f;
+      for (int c = 0; c < nch; ++c) {
+        out[c][n] = x[c];
+        outPeak = std::max(outPeak, std::fabs(x[c]));
+      }
+      mOutPeak = std::max(mOutPeak, outPeak);
 
-        // 5. Delay
-        if (mDelayEnable)
-          sample = mDelay[channel].process(sample);
-
-        // 6. Reverb
-        if (mReverbEnable)
-          sample = mReverb[channel].process(sample);
-
-        // 7. Limiter (TruePeak - 1x is fine as it implements its own
-        // lookahead/ISP check logic if robust, or just relies on previous OS
-        // being clean)
-        if (mLimiterEnable)
-          sample = mLimiter[channel].process(sample);
-
-        // 8. Global Gain
-        out[frameIndex] = sample * mGain;
+      if (++mMeterCounter >= kMeterInterval) {
+        mMeterCounter = 0;
+        updateMeters();
       }
     }
-  }
-
-  void handleOneEvent(AUEventSampleTime now, AURenderEvent const *event) {
-    switch (event->head.eventType) {
-    case AURenderEventParameter: {
-      handleParameterEvent(now, event->parameter);
-      break;
-    }
-    default:
-      break;
-    }
-  }
-
-  void handleParameterEvent(AUEventSampleTime now,
-                            AUParameterEvent const &parameterEvent) {
-    setParameter(parameterEvent.parameterAddress, parameterEvent.value);
-  }
-
-  // Latency Report (4x Oversampling + Limiter Lookahead)
-  double getLatency() {
-    // Oversampler Latency (16 samples at 1x)
-    double osLatency = 0.0;
-    if (!mOversampler.empty())
-      osLatency = mOversampler[0].getLatency();
-
-    // Limiter Lookahead (Seconds converted to samples)
-    // Actually limiter has fixed delay buffer?
-    // check TruePeakLimiter implementation: uses lookaheadDelay samples.
-    // But lookahead is a parameter.
-    // So we report max possible? Or current?
-    // Host latency property usually static or changes trigger restart.
-    // Let's report current.
-    double limLatency = 0.0; // Handled by limiter class? No getter yet.
-    // We know mLimiterLookahead is ms.
-    // latency = ms * fs / 1000.
-    double limSamples = mLimiterLookahead / 1000.0 * mSampleRate;
-
-    return osLatency + limSamples;
   }
 
 private:
-  void updateAutoLevel() {
-    for (auto &al : mAutoLevel)
-      al.setParameters(mAutoLevelTarget, mAutoLevelRange, mAutoLevelSpeed,
-                       mSampleRate * 4.0);
+  enum { kSlots = 96, kMeterInterval = 64 };
+  static constexpr int kFixedLatency =
+      aiv::Preamp::kLatency + aiv::Saturator::kLatency;
+
+  void set(AUParameterAddress address, float value) {
+    mParam[address].store(value, std::memory_order_relaxed);
   }
 
-  void updatePitch() {
-    for (auto &p : mPitch)
-      p.setParameters(mPitchAmount, mPitchSpeed, mSampleRate * 4.0);
+  int lookaheadSamples() const {
+    const double ms = getParameter(AIVParameterAddressLimiterLookahead);
+    const int maxLook =
+        (int)(aiv::TruePeakLimiter::kMaxLookaheadMs * 0.001 * mSampleRate) + 2;
+    return aiv::clampTo((int)std::lround(ms * 0.001 * mSampleRate), 1, maxLook - 2);
   }
 
-  void updateGate() {
-    for (auto &g : mGate)
-      g.setParameters(mGateThresh, mGateRange, mGateAttack, mGateHold,
-                      mGateRelease, mGateHysteresis, mSampleRate * 4.0);
-  }
-
-  void updateDeesser() {
-    for (auto &ds : mDeesser)
-      ds.setParameters(mDeesserThresh, mDeesserFreq, mDeesserRange,
-                       mDeesserRatio, mSampleRate * 4.0);
-  }
-
-  void updateEQ() {
-    // Safety HPF: 20Hz, Q=0.707
-    for (auto &eq : mSafetyHPF)
-      eq.setParameters(ZDFFilter::HighPass, 20.0, 0.707, 0.0,
-                       mSampleRate * 4.0);
-
-    // Band 1: Main HPF (User controls Freq)
-    for (auto &eq : mHPF)
-      eq.setParameters(ZDFFilter::HighPass, mEQ1Freq, 0.707, 0.0,
-                       mSampleRate * 4.0);
-
-    // Band 2: Low Mid Cut (Peaking) - Using Biquad for stability
-    // CLAMP Q to avoid instability
-    double safeQ2 = std::max(0.1f, std::min(mEQ2Q, 10.0f));
-    for (auto &eq : mLowMidCut)
-      eq.calculateCoefficients(BiquadFilter::Peaking, mEQ2Freq, safeQ2,
-                               mEQ2Gain, mSampleRate * 4.0);
-
-    // Band 3: High Shelf (Standard Biquad)
-    for (auto &eq : mEQBand3)
-      eq.calculateCoefficients(BiquadFilter::HighShelf, mEQ3Freq, mEQ3Q,
-                               mEQ3Gain, mSampleRate * 4.0);
-  }
-
-  void updateFilter() {
-    // Main LPF
-    // Map Resonance (-20 to 20dB) to Q
-    // Q = 0.707 * 10^(db/20)
-    double q = 0.707 * pow(10.0, mResonance / 20.0);
-
-    for (auto &f : mLPF)
-      f.setParameters(ZDFFilter::LowPass, mCutoff, q, 0.0, mSampleRate * 4.0);
-    // Using HighPass for LPF module? Wait. ZDFFilter::HighPass is enum 0.
-    // ZDFFilter has HighPass and Peaking.
-    // Does it support LowPass?
-    // Let's check ZDFFilter class.
-  }
-
-  void updateComp() {
-    for (auto &c : mCompressor) {
-      c.setAutoMakeup(mCompAutoMakeup);
-      c.setParameters(mCompThresh, mCompRatio, mCompAttack, mCompRelease,
-                      mCompMakeup, mSampleRate * 4.0);
+  void handleOneEvent(const AURenderEvent *event) {
+    switch (event->head.eventType) {
+    case AURenderEventParameter:
+    case AURenderEventParameterRamp:
+      // Ramps are handled by the modules' own smoothing.
+      setParameter(event->parameter.parameterAddress, event->parameter.value);
+      break;
+    default:
+      break;
     }
   }
 
-  void updateDelay() {
-    for (auto &d : mDelay)
-      d.setParameters(mDelayTime, mDelayFeedback, mDelayMix, mSampleRate);
+  template <typename Get> static aiv::EQSettings eqSettings(Get get) {
+    aiv::EQSettings s;
+    s.lowCutFreq = get(AIVParameterAddressEQLowCutFreq);
+    s.lowFreq = get(AIVParameterAddressEQBand1Freq);
+    s.lowGain = get(AIVParameterAddressEQBand1Gain);
+    s.lowQ = get(AIVParameterAddressEQBand1Q);
+    s.midFreq = get(AIVParameterAddressEQBand2Freq);
+    s.midGain = get(AIVParameterAddressEQBand2Gain);
+    s.midQ = get(AIVParameterAddressEQBand2Q);
+    s.highFreq = get(AIVParameterAddressEQBand3Freq);
+    s.highGain = get(AIVParameterAddressEQBand3Gain);
+    s.highQ = get(AIVParameterAddressEQBand3Q);
+    s.highCutFreq = get(AIVParameterAddressCutoff);
+    s.highCutResonanceDb = get(AIVParameterAddressResonance);
+    // Guard against nonsense from a damaged preset.
+    s.lowCutFreq = aiv::clampTo(s.lowCutFreq, 20.0f, 1000.0f);
+    s.lowFreq = aiv::clampTo(s.lowFreq, 20.0f, 20000.0f);
+    s.midFreq = aiv::clampTo(s.midFreq, 20.0f, 20000.0f);
+    s.highFreq = aiv::clampTo(s.highFreq, 20.0f, 20000.0f);
+    s.highCutFreq = aiv::clampTo(s.highCutFreq, 20.0f, 20000.0f);
+    s.lowGain = aiv::clampTo(s.lowGain, -24.0f, 24.0f);
+    s.midGain = aiv::clampTo(s.midGain, -24.0f, 24.0f);
+    s.highGain = aiv::clampTo(s.highGain, -24.0f, 24.0f);
+    s.lowQ = aiv::clampTo(s.lowQ, 0.1f, 10.0f);
+    s.midQ = aiv::clampTo(s.midQ, 0.1f, 10.0f);
+    s.highQ = aiv::clampTo(s.highQ, 0.1f, 10.0f);
+    return s;
   }
 
-  void updateReverb() {
-    for (auto &r : mReverb)
-      r.setParameters(mReverbSize, mReverbDamp, mReverbMix, mSampleRate);
+  /// Copies changed parameter values to the render thread's own copy.
+  void pullParameters() {
+    bool changed = false;
+    for (int i = 0; i < kSlots; ++i) {
+      const float v = mParam[i].load(std::memory_order_relaxed);
+      if (v != mLive[i] && v == v) { // ignore NaN
+        mLive[i] = v;
+        changed = true;
+      }
+    }
+    if (changed)
+      pushParameters();
   }
 
-  void updateLimiter() {
-    for (auto &l : mLimiter)
-      l.setParameters(mLimiterCeiling, mLimiterLookahead, 100.0,
-                      mSampleRate); // Fixed 100ms release
+  static bool on(float v) { return v > 0.5f; }
+
+  /// Hands the current values to the modules.
+  void pushParameters() {
+    const float *p = mLive;
+    const bool smart = on(p[AIVParameterAddressSmartEnable]);
+
+    mPreamp.setParameters(p[AIVParameterAddressInputGain],
+                          p[AIVParameterAddressSaturation],
+                          on(p[AIVParameterAddressPhaseInvert]), smart);
+
+    mGate.setParameters(
+        p[AIVParameterAddressGateThresh], p[AIVParameterAddressGateRange],
+        p[AIVParameterAddressGateAttack], p[AIVParameterAddressGateHold],
+        p[AIVParameterAddressGateRelease], p[AIVParameterAddressGateHysteresis]);
+    mGate.setEnabled(on(p[AIVParameterAddressGateEnable]));
+
+    mAutoLevel.setParameters(p[AIVParameterAddressAutoLevelTarget],
+                             p[AIVParameterAddressAutoLevelRange],
+                             p[AIVParameterAddressAutoLevelSpeed]);
+    mAutoLevel.setEnabled(on(p[AIVParameterAddressAutoLevelEnable]));
+
+    mPitch.setParameters(p[AIVParameterAddressPitchAmount],
+                         p[AIVParameterAddressPitchSpeed]);
+    mPitch.setEnabled(on(p[AIVParameterAddressPitchEnable]));
+
+    mDeesser.setParameters(
+        p[AIVParameterAddressDeesserThresh], p[AIVParameterAddressDeesserFreq],
+        p[AIVParameterAddressDeesserRatio], p[AIVParameterAddressDeesserRange]);
+    mDeesser.setEnabled(on(p[AIVParameterAddressDeesserEnable]));
+
+    mEQ.setSettings(eqSettings([p](AUParameterAddress a) { return p[a]; }));
+    mEQ.setSmart(smart);
+    mEQ.setEnabled(on(p[AIVParameterAddressEQEnable]));
+
+    mCompressor.setParameters(
+        p[AIVParameterAddressCompThresh], p[AIVParameterAddressCompRatio],
+        p[AIVParameterAddressCompAttack], p[AIVParameterAddressCompRelease],
+        p[AIVParameterAddressCompMakeup],
+        on(p[AIVParameterAddressCompAutoMakeup]));
+    mCompressor.setEnabled(on(p[AIVParameterAddressCompEnable]));
+
+    mSaturator.setParameters(p[AIVParameterAddressSatDrive],
+                             p[AIVParameterAddressSatType] > 0.5f ? 1 : 0);
+    mSaturator.setSmart(smart);
+    mSaturator.setEnabled(on(p[AIVParameterAddressSatEnable]));
+
+    mDelay.setParameters(p[AIVParameterAddressDelayTime],
+                         p[AIVParameterAddressDelayFeedback],
+                         p[AIVParameterAddressDelayMix]);
+    mDelay.setEnabled(on(p[AIVParameterAddressDelayEnable]));
+
+    mReverb.setParameters(p[AIVParameterAddressReverbSize],
+                          p[AIVParameterAddressReverbDamp],
+                          p[AIVParameterAddressReverbMix]);
+    mReverb.setEnabled(on(p[AIVParameterAddressReverbEnable]));
+
+    mLimiter.setParameters(p[AIVParameterAddressLimiterCeiling],
+                           p[AIVParameterAddressLimiterLookahead], 100.0f);
+    mLimiter.setEnabled(on(p[AIVParameterAddressLimiterEnable]));
+
+    mOutputGain.set(aiv::clampTo(p[AIVParameterAddressGain], 0.0f, 2.0f));
+    mBypassFade.set(on(p[AIVParameterAddressBypass]));
+    mLatency = kFixedLatency + mLimiter.latency();
   }
 
-  void updatePreamp() { mInputGainLin = std::pow(10.0f, mInputGainDb / 20.0f); }
+  void snapParameters() {
+    mPreamp.snapParameters();
+    mGate.snapParameters();
+    mAutoLevel.snapParameters();
+    mPitch.snapParameters();
+    mDeesser.snapParameters();
+    mEQ.snapParameters();
+    mCompressor.snapParameters();
+    mSaturator.snapParameters();
+    mDelay.snapParameters();
+    mReverb.snapParameters();
+    mLimiter.snapParameters();
+    mOutputGain.snap();
+    mBypassFade.snap();
+  }
 
-  // MARK: Member Variables
-  AUHostMusicalContextBlock mMusicalContextBlock;
+  void resetState() {
+    resetModules();
+    for (auto &d : mDryDelay)
+      d.reset();
+    mInPeak = mOutPeak = 0.0f;
+    mWarmup = 0;
+    mChainStale = false;
+  }
+
+  void resetModules() {
+    mPreamp.reset();
+    mGate.reset();
+    mAutoLevel.reset();
+    mPitch.reset();
+    mDeesser.reset();
+    mEQ.reset();
+    mCompressor.reset();
+    mSaturator.reset();
+    mDelay.reset();
+    mReverb.reset();
+    mLimiter.reset();
+  }
+
+  void publish(int index, float value) {
+    mMeter[index].store(value, std::memory_order_relaxed);
+  }
+
+  /// Gain meters jump to a new reduction at once and fall back slowly, so a
+  /// UI polling at 30 Hz still sees short events.
+  void publishHeld(int index, float value) {
+    float &held = mHeld[index];
+    held = std::fabs(value) > std::fabs(held) ? value : value + mMeterRelease * (held - value);
+    if (std::fabs(held) < 0.01f)
+      held = 0.0f;
+    publish(index, held);
+  }
+
+  void updateMeters() {
+    publishHeld(AIVMeterInputPeak, mInPeak);
+    publishHeld(AIVMeterOutputPeak, mOutPeak);
+    mInPeak = mOutPeak = 0.0f;
+    publishHeld(AIVMeterGateReduction, mGate.reductionDb());
+    publish(AIVMeterAutoLevelGain, mAutoLevel.gainDb());
+    publishHeld(AIVMeterDeesserReduction, mDeesser.reductionDb());
+    publishHeld(AIVMeterCompReduction, mCompressor.reductionDb());
+    publishHeld(AIVMeterLimiterReduction, mLimiter.reductionDb());
+    publish(AIVMeterMudCut, mEQ.mudCutDb());
+    publish(AIVMeterDriveDamping, mSaturator.dampingDb());
+    publish(AIVMeterSmartPad, mPreamp.padDb());
+  }
+
+  // Parameter transport.
+  std::atomic<float> mParam[kSlots];
+  float mLive[kSlots] = {0};
+  std::atomic<float> mMeter[AIVMeterCount];
+  float mHeld[AIVMeterCount] = {0};
+  std::atomic<bool> mResetRequested{false};
 
   double mSampleRate = 44100.0;
-  double mGain = 0.5;
-  bool mBypassed = false;
-
-  // Preamp State
-  float mInputGainDb = 0.0f;
-  float mInputGainLin = 1.0f;
-  float mSaturation = 0.0f;
-  bool mPhaseInvert = false;
-
-  AUAudioFrameCount mMaxFramesToRender = 1024;
   int mChannelCount = 2;
+  AUAudioFrameCount mMaxFramesToRender = 1024;
+  bool mInitialized = false;
 
-  // DSP Modules (Vector for multi-channel)
-  std::vector<PitchShifter> mPitch;
-  std::vector<AutoLevel> mAutoLevel;
-  std::vector<NoiseGate> mGate;
-  std::vector<Deesser> mDeesser;
-  std::vector<ZDFFilter> mSafetyHPF;
-  std::vector<ZDFFilter> mHPF;
-  std::vector<BiquadFilter> mLowMidCut;
-  std::vector<BiquadFilter> mEQBand3;
-  std::vector<ZDFFilter> mLPF;
-  std::vector<FETCompressor> mCompressor;
-  std::vector<Saturator> mSaturator;
-  std::vector<DelayLine> mDelay;
-  std::vector<FDNReverb> mReverb;
-  std::vector<Oversampler> mOversampler;
-  std::vector<CrossNormalizer> mNormalizer;
-  std::vector<TruePeakLimiter> mLimiter;
+  // The chain.
+  aiv::Preamp mPreamp;
+  aiv::NoiseGate mGate;
+  aiv::AutoLevel mAutoLevel;
+  aiv::PitchShifter mPitch;
+  aiv::DeEsser mDeesser;
+  aiv::Equalizer mEQ;
+  aiv::FETCompressor mCompressor;
+  aiv::Saturator mSaturator;
+  aiv::EchoDelay mDelay;
+  aiv::FDNReverb mReverb;
+  aiv::TruePeakLimiter mLimiter;
 
-  // Parameter State Cache
-  float mPitchAmount = 0;
-  float mPitchSpeed = 20;
+  // Output stage.
+  aiv::FixedDelay mDryDelay[aiv::kMaxChannels];
+  aiv::Smoother mOutputGain;
+  aiv::Fade mBypassFade;
+  int mWarmup = 0;
+  bool mChainStale = false;
+  int mLatency = kFixedLatency;
 
-  float mAutoLevelTarget = -10, mAutoLevelRange = 12, mAutoLevelSpeed = 50;
-
-  float mGateThresh = -40, mGateRange = -20, mGateAttack = 1.0, mGateHold = 150,
-        mGateRelease = 300, mGateHysteresis = 6.0;
-
-  float mDeesserThresh = -20, mDeesserFreq = 5000, mDeesserRatio = 5,
-        mDeesserRange = -6.0;
-
-  float mEQ1Freq = 100, mEQ1Gain = 0, mEQ1Q = 0.7;
-  float mEQ2Freq = 1000, mEQ2Gain = 0, mEQ2Q = 0.7;
-  float mEQ3Freq = 5000, mEQ3Gain = 0, mEQ3Q = 0.7;
-
-  float mCompThresh = -20, mCompRatio = 2.0, mCompAttack = 10,
-        mCompRelease = 100, mCompMakeup = 0;
-  bool mCompAutoMakeup = false;
-
-  float mSatDrive = 0, mSatType = 0;
-
-  float mDelayTime = 0.5, mDelayFeedback = 20, mDelayMix = 0;
-
-  float mReverbSize = 0.5f, mReverbDamp = 0.5f, mReverbMix = 0.0f;
-  float mLimiterCeiling = -0.1f, mLimiterLookahead = 2.0f;
-
-  float mCutoff = 20000.0f;
-  float mResonance = 0.0f;
-
-  std::vector<float> mScratchBuffer;
-
-  // Module Enables (Default OFF)
-  bool mGateEnable = false;
-  bool mDeesserEnable = false;
-  bool mEQEnable = false;
-  bool mCompEnable = false;
-  bool mSatEnable = false;
-  bool mDelayEnable = false;
-  bool mReverbEnable = false;
-  bool mPitchEnable = false;
-  bool mLimiterEnable = false;
+  // Metering.
+  float mInPeak = 0.0f, mOutPeak = 0.0f, mMeterRelease = 0.0f;
+  int mMeterCounter = 0;
 };

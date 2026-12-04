@@ -26,13 +26,11 @@ public struct AIVMainView: View {
                     
                     Spacer()
                     
-                    Text("RACK VIEW")
-                        .font(.caption)
-                        .foregroundColor(.gray)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.1))
-                        .cornerRadius(4)
+                    VStack(spacing: 4) {
+                        LevelMeter(levelDb: viewModel.meters.inputPeakDb, label: "IN")
+                        LevelMeter(levelDb: viewModel.meters.outputPeakDb, label: "OUT")
+                    }
+                    .frame(width: 170)
                 }
                 .padding()
                 .background(Color(red: 0.12, green: 0.12, blue: 0.14))
@@ -42,13 +40,17 @@ public struct AIVMainView: View {
                 // Scrollable Rack
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(spacing: 15) {
-                        OutputPanel(viewModel: viewModel)
+                        // Top to bottom in signal-flow order.
                         InputPanel(viewModel: viewModel)
                         GatePanel(viewModel: viewModel)
+                        AutoLevelPanel(viewModel: viewModel)
                         PitchDeesserPanel(viewModel: viewModel)
                         EQPanel(viewModel: viewModel)
                         DynamicsPanel(viewModel: viewModel)
+                        SaturationPanel(viewModel: viewModel)
                         SpatialPanel(viewModel: viewModel)
+                        LimiterPanel(viewModel: viewModel)
+                        OutputPanel(viewModel: viewModel)
                     }
                     .padding()
                     .padding(.bottom, 40)
@@ -59,6 +61,9 @@ public struct AIVMainView: View {
             if let au = audioUnit {
                 viewModel.connect(audioUnit: au)
             }
+        }
+        .onDisappear {
+            viewModel.disconnectMeters()
         }
         .onChange(of: audioUnit) { newAU in
              if let au = newAU {

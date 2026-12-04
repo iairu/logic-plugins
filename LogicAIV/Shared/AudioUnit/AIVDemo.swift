@@ -2,7 +2,7 @@
 See LICENSE folder for this sample’s licensing information.
 
 Abstract:
-An AUAudioUnit subclass implementing a low-pass filter with resonance.
+An AUAudioUnit subclass implementing the AIV vocal channel strip.
 */
 
 import Foundation
@@ -56,17 +56,49 @@ public class AIVDemo: AUAudioUnit {
     }
 
     public override var factoryPresets: [AUAudioUnitPreset] {
-        return [
-            AUAudioUnitPreset(number: 0, name: "Prominent"),
-            AUAudioUnitPreset(number: 1, name: "Bright"),
-            AUAudioUnitPreset(number: 2, name: "Warm")
-        ]
+        return AIVDemo.presets.enumerated().map { AUAudioUnitPreset(number: $0.offset, name: $0.element.name) }
     }
 
-    private let factoryPresetValues:[(cutoff: AUValue, resonance: AUValue)] = [
-        (2500.0, 5.0),    // "Prominent"
-        (14_000.0, 12.0), // "Bright"
-        (384.0, -3.0)     // "Warm"
+    /// Factory presets. Each one starts from the parameter defaults and only
+    /// lists what it changes.
+    private static let presets: [(name: String, values: [AIVParameterAddress: AUValue])] = [
+        // Forward, controlled lead vocal: presence lift, firm compression.
+        ("Prominent", [
+            .gateEnable: 1, .gateThresh: -50, .gateRange: -12,
+            .deesserEnable: 1, .deesserThresh: -32, .deesserRange: -6,
+            .eqEnable: 1, .eqLowCutFreq: 90,
+            .eqBand1Freq: 180, .eqBand1Gain: -1.5,
+            .eqBand2Freq: 3200, .eqBand2Gain: 3, .eqBand2Q: 0.9,
+            .eqBand3Freq: 10000, .eqBand3Gain: 2,
+            .compEnable: 1, .compThresh: 6, .compRatio: 4, .compAttack: 8, .compRelease: 120,
+            .compAutoMakeup: 1,
+            .limiterEnable: 1
+        ]),
+        // Airy and open: high shelf, light compression, a little room.
+        ("Bright", [
+            .deesserEnable: 1, .deesserThresh: -34, .deesserFreq: 6500, .deesserRange: -9,
+            .eqEnable: 1, .eqLowCutFreq: 110,
+            .eqBand1Freq: 250, .eqBand1Gain: -2,
+            .eqBand2Freq: 4500, .eqBand2Gain: 1.5, .eqBand2Q: 0.7,
+            .eqBand3Freq: 9000, .eqBand3Gain: 4.5,
+            .compEnable: 1, .compThresh: 3, .compRatio: 3, .compAttack: 15, .compRelease: 150,
+            .compAutoMakeup: 1,
+            .reverbEnable: 1, .reverbSize: 35, .reverbDamp: 35, .reverbMix: 12,
+            .limiterEnable: 1
+        ]),
+        // Full and smooth: low shelf, softened top, tube drive, slow compression.
+        ("Warm", [
+            .saturation: 20,
+            .eqEnable: 1, .eqLowCutFreq: 60,
+            .eqBand1Freq: 160, .eqBand1Gain: 2.5,
+            .eqBand2Freq: 2800, .eqBand2Gain: -1.5, .eqBand2Q: 0.8,
+            .eqBand3Freq: 7000, .eqBand3Gain: -1.5,
+            .cutoff: 14000,
+            .compEnable: 1, .compThresh: 4, .compRatio: 3, .compAttack: 25, .compRelease: 250,
+            .compAutoMakeup: 1,
+            .satEnable: 1, .satDrive: 35, .satType: 1,
+            .limiterEnable: 1
+        ])
     ]
 
     private var _currentPreset: AUAudioUnitPreset?
@@ -83,8 +115,8 @@ public class AIVDemo: AUAudioUnit {
             
             // Factory presets need to always have a number >= 0.
             if preset.number >= 0 {
-                let values = factoryPresetValues[preset.number]
-                // parameters.setParameterValues(cutoff: values.cutoff, resonance: values.resonance)
+                guard preset.number < AIVDemo.presets.count else { return }
+                parameters.apply(AIVDemo.presets[preset.number].values)
                 _currentPreset = preset
             }
             // User presets are always negative.
@@ -112,7 +144,7 @@ public class AIVDemo: AUAudioUnit {
         // Create adapter to communicate to underlying C++ DSP code
         kernelAdapter = AIVDSPKernelAdapter()
         
-        // Create parameters object to control cutoff frequency and resonance
+        // Create the parameter tree and connect it to the kernel
         parameters = AIVDemoParameters(kernelAdapter: kernelAdapter)
 
         // Init super class
@@ -120,9 +152,55 @@ public class AIVDemo: AUAudioUnit {
 
         // Log component description values
         log(componentDescription)
-        
-        // Set the default preset
-        currentPreset = factoryPresets.first
+
+        // The plug-in opens neutral (every module off, parameters at their
+        // defaults); the factory presets are starting points to pick from.
+
+        // Tell the host when the delay compensation or the tail changes.
+        parameters.timingDidChange = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.willChangeValue(forKey: "latency")
+                self.didChangeValue(forKey: "latency")
+                self.willChangeValue(forKey: "tailTime")
+                self.didChangeValue(forKey: "tailTime")
+            }
+        }
+    }
+
+    // MARK: - Host integration
+
+    /// Processing delay (oversampling filters and limiter look-ahead), so
+    /// Logic can compensate for it.
+    public override var latency: TimeInterval {
+        return kernelAdapter.latency
+    }
+
+    /// How long delay and reverb keep sounding after the input stops.
+    public override var tailTime: TimeInterval {
+        return kernelAdapter.tailTime
+    }
+
+    /// Mono -> mono and stereo -> stereo.
+    public override var channelCapabilities: [NSNumber]? {
+        return [1, 1, 2, 2]
+    }
+
+    /// Logic's plug-in power button: a click-free, latency-matched bypass.
+    public override var shouldBypassEffect: Bool {
+        get { return kernelAdapter.bypassed }
+        set { kernelAdapter.bypassed = newValue }
+    }
+
+    /// Called by the host on transport jumps: clear all audio history.
+    public override func reset() {
+        super.reset()
+        kernelAdapter.reset()
+    }
+
+    /// Latest value of a meter, for the user interface.
+    func meterValue(_ meter: AIVMeter) -> Float {
+        return kernelAdapter.meterValue(meter)
     }
 
     private func log(_ acd: AudioComponentDescription) {
@@ -185,7 +263,7 @@ public class AIVDemo: AUAudioUnit {
         var indexSet = IndexSet()
 
         let min = CGSize(width: 400, height: 100)
-        let max = CGSize(width: 800, height: 500)
+        let max = CGSize(width: 1400, height: 900)
 
         for (index, config) in availableViewConfigurations.enumerated() {
 

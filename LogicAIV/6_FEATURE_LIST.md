@@ -1,5 +1,22 @@
 # AIV Vocal Chain - Comprehensive Feature List & Roadmap
 
+> **Status of the implementation.** The roadmap and specifications below are
+> the original design notes. What the plug-in actually does today is described
+> in the repository README ("LogicAIV – signal chain") and verified by the
+> measurements in `Tests/`. Where the two differ, the README and the code are
+> authoritative; the main differences are:
+>
+> * The compressor is the FET design only (no opto stage).
+> * The de-esser is a dynamic high shelf with a band-passed detector rather
+>   than a spectral-centroid detector.
+> * The gate has hysteresis, hold and range but no look-ahead.
+> * The "cross-normalisation" idea became **Smart Assist**: mud cut in the EQ,
+>   harshness guard on the saturation drive and an input pad. The link between
+>   Auto Level and the compressor threshold was dropped: the compressor has a
+>   fixed threshold by design, and Auto Level already delivers a steady level
+>   into it, so the link only made the two fight each other.
+
+
 This document outlines the development roadmap and detailed technical specifications for the AIV Vocal Chain, derived from the advanced physics research in `5_PHYSICS_RESEARCH.md`.
 
 ## Development Roadmap

@@ -1,1389 +1,2195 @@
 //
 //  AIVDSPClasses.hpp
-//  AIVExtension
+//  AIV Vocal Chain
 //
-//  Created by AIV on 02/02/2026.
+//  The signal-processing building blocks of the chain. Everything in this file
+//  is plain C++ with no Apple dependencies, so it can be compiled and measured
+//  off-device (see LogicAIV/Tests).
+//
+//  Conventions
+//  -----------
+//  * Every module works on one frame at a time: `process(float *frame, int nch)`
+//    with 1 or 2 channels. Dynamics modules are stereo-linked (one detector,
+//    one gain for both channels) so the image never shifts.
+//  * `prepare(sampleRate)` allocates. Nothing allocates while rendering.
+//  * Setters only store targets and coefficients. Audible values are smoothed
+//    inside the module, so parameters can be automated without zipper noise.
+//  * Modules that can be switched on and off fade over a few milliseconds
+//    instead of switching, and keep their delay constant in both states, so
+//    the latency reported to the host never depends on what is enabled.
 //
 
 #pragma once
 
-#import <algorithm>
-#import <cmath>
-#import <vector>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
 
-// Constants
-const double kPi = 3.14159265358979323846;
+#if defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 
-// Enum for identification of spectral bands
-enum SpectralBand {
-  kBand_Sub,     // < 100 Hz
-  kBand_Mud,     // 200 - 500 Hz
-  kBand_Core,    // 500 Hz - 2 kHz
-  kBand_Screech, // 2 kHz - 5 kHz
-  kBand_Air      // > 8 kHz
-};
+namespace aiv {
 
-// --- CrossNormalizer Supervisor ---
-class CrossNormalizer {
-public:
-  CrossNormalizer() {
-    mTargetRMS_Input = -18.0f;
-    mTargetPeak_Output = -1.0f;
-  }
+constexpr double kPi = 3.14159265358979323846;
+constexpr int kMaxChannels = 2;
 
-  // Called once per block to update control signals
-  void processLogic(const float *inputBuffer, int numSamples,
-                    float currentGateState, float currentCompGR,
-                    double sampleRate) {
+// MARK: - Small helpers
 
-    // Calculate coeffs if sample rate changed (approx check)
-    // 1-pole coeff: exp(-2pi * freq / sr)
-    if (sampleRate != mSampleRate) {
-      mSampleRate = sampleRate;
-      coeff200 = 1.0 - std::exp(-2.0 * kPi * 200.0 / sampleRate);
-      coeff500 = 1.0 - std::exp(-2.0 * kPi * 500.0 / sampleRate);
-      coeff2000 = 1.0 - std::exp(-2.0 * kPi * 2000.0 / sampleRate);
-      coeff5000 = 1.0 - std::exp(-2.0 * kPi * 5000.0 / sampleRate);
-    }
-
-    // 1. ANALYZE INPUT (Tap A) & SPECTRAL BANDS (Tap C)
-    // We iterate the buffer to update filter states and accumulate energy
-    float sumSq = 0.0f;
-    float peak = 0.0f;
-
-    float sumMud = 0.0f;
-    float sumCore = 0.0f;
-    float sumScreech = 0.0f;
-
-    for (int i = 0; i < numSamples; ++i) {
-      float s = inputBuffer[i];
-      float absS = std::fabs(s);
-      if (absS > peak)
-        peak = absS;
-      sumSq += s * s;
-
-      // 1-pole LPFs
-      // y += coeff * (x - y)
-      state200 += coeff200 * (s - state200);
-      state500 += coeff500 * (s - state500);
-      state2000 += coeff2000 * (s - state2000);
-      state5000 += coeff5000 * (s - state5000);
-
-      // Band Isolation (Subtraction)
-      // Mud: 200-500Hz -> LPF500 - LPF200
-      float mudSample = state500 - state200;
-      sumMud += mudSample * mudSample;
-
-      // Core: 500-2000Hz -> LPF2000 - LPF500
-      float coreSample = state2000 - state500;
-      sumCore += coreSample * coreSample;
-
-      // Screech: 2000-5000Hz -> LPF5000 - LPF2000
-      float screechSample = state5000 - state2000;
-      sumScreech += screechSample * screechSample;
-    }
-
-    float inputRMS = std::sqrt(sumSq / numSamples + 1e-9f);
-
-    // 2. SAFETY PRE-GAIN (Clipping Fix)
-    // Fast attack, slow release safety pad
-    if (peak > 0.707f) { // -3dB
-      // Attenuate to target -6dB (0.5)
-      // Gain = 0.5 / peak;
-      float requiredGain = 0.5f / peak;
-      if (requiredGain < mSafetyPadGain)
-        mSafetyPadGain = requiredGain;
-    } else {
-      mSafetyPadGain = 0.999f * mSafetyPadGain + 0.001f * 1.0f;
-    }
-
-    // 3. AUTO-LEVEL LOGIC
-    if (currentGateState > 0.5f) {
-      float errordB = mTargetRMS_Input - 20.0f * log10f(inputRMS + 0.0001f);
-      mAutoLevelGainDB = errordB;
-      if (mAutoLevelGainDB > 12.0f)
-        mAutoLevelGainDB = 12.0f;
-      if (mAutoLevelGainDB < -12.0f)
-        mAutoLevelGainDB = -12.0f;
-    }
-
-    // 4. LINK COMPRESSOR
-    mCompThresholdOffset = mAutoLevelGainDB;
-
-    // 5. SPECTRAL LOGIC
-    float mudRMS = std::sqrt(sumMud / numSamples + 1e-9f);
-    float coreRMS = std::sqrt(sumCore / numSamples + 1e-9f);
-    float screechRMS = std::sqrt(sumScreech / numSamples + 1e-9f);
-
-    // MUD CUT
-    // If Mud is > Core (Reference: Pink noise, Mud should be ~equal or less
-    // than Core?) Actually Mud (200-500) vs Core (500-2000). Bandwidth is
-    // similar (1.3 oct vs 2 oct). Let's assume ratio threshold 1.2
-    float mudRatio = mudRMS / (coreRMS + 1e-5f);
-    if (mudRatio > 1.2f && inputRMS > 0.05f) {
-      float excess = mudRatio - 1.2f;
-      mMudCutDB = -1.0f * (excess * 6.0f);
-      if (mMudCutDB < -9.0f)
-        mMudCutDB = -9.0f;
-    } else {
-      mMudCutDB *= 0.98f; // Release
-    }
-
-    // SCREECH DAMPING
-    // If Screech > Core * 0.8 (Screech should be lower in pink noise)
-    float screechRatio = screechRMS / (coreRMS + 1e-5f);
-    if (screechRatio > 0.8f && inputRMS > 0.05f) {
-      mSatDriveScaler = 0.7f; // Dampen
-    } else {
-      mSatDriveScaler = mSatDriveScaler * 0.99f + 0.01f * 1.0f; // Recover
-    }
-  }
-
-  float getSafetyPad() const { return mSafetyPadGain; }
-  float getAutoLevelGain() const { return mAutoLevelGainDB; }
-  float getCompThresholdAdjust() const { return mCompThresholdOffset; }
-  float getMudEqCut() const { return mMudCutDB; }
-  float getSatDriveScaler() const { return mSatDriveScaler; }
-
-private:
-  float mSafetyPadGain = 1.0f;
-  float mAutoLevelGainDB = 0.0f;
-  float mCompThresholdOffset = 0.0f;
-  float mMudCutDB = 0.0f;
-  float mSatDriveScaler = 1.0f;
-
-  float mTargetRMS_Input;
-  float mTargetPeak_Output;
-
-  // Analysis Filters
-  double mSampleRate = 44100.0;
-  float state200 = 0, state500 = 0, state2000 = 0, state5000 = 0;
-  float coeff200 = 0, coeff500 = 0, coeff2000 = 0, coeff5000 = 0;
-
-  float calculateRMS(const float *buffer, int numSamples) {
-    // unused helper now integrated in main loop
+inline float dbToLin(float db) { return std::exp(db * 0.11512925464970229f); }
+inline float linToDb(float lin) {
+  return 8.685889638065035f * std::log(std::max(lin, 1.0e-9f));
+}
+template <typename T> inline T clampTo(T v, T lo, T hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+inline int nextPow2(int v) {
+  int p = 1;
+  while (p < v)
+    p <<= 1;
+  return p;
+}
+/// One-pole coefficient for a time constant in milliseconds.
+inline float timeCoef(double ms, double sampleRate) {
+  if (ms <= 0.0)
     return 0.0f;
-  }
-  float calculatePeak(const float *buffer, int numSamples) {
-    // unused helper now integrated in main loop
-    return 0.0f;
-  }
-};
+  return (float)std::exp(-1.0 / (0.001 * ms * sampleRate));
+}
 
-// --- ZDF Filter (TPT SVF) ---
-class ZDFFilter {
+/// Turns on flush-to-zero for the lifetime of the object, so decaying filter
+/// and reverb tails never fall into (very slow) denormal arithmetic.
+class ScopedNoDenormals {
 public:
-  enum Type { HighPass, Peaking, LowPass };
-
-  void setParameters(Type type, double freq, double Q, double gainDb,
-                     double sampleRate) {
-    this->type = type;
-
-    // Pre-warp frequency
-    double w = kPi * freq / sampleRate;
-    g = std::tan(w);
-
-    // Q limiting
-    if (Q < 0.1)
-      Q = 0.1;
-    this->Q = Q;
-
-    // Gain (for Peaking)
-    // For peaking, we often adjust Q or K based on gain, but standard TPT:
-    // K = A.
-    // Let's use standard constant-Q peaking logic
-    A = std::pow(
-        10.0,
-        gainDb / 40.0); // A is linear gain^0.5 usually, or just linear logic
-    // Actually standard typically uses A = 10^(G/40).
-
-    // Optimization: Pre-calculate denominator
-    // SVF Feedback scaling: R = 1 / (2*Q) ? Or just use 1/Q damping
-    // Using standard topology:
-    // iceq_d = 1 / (1 + g * (g + 1/Q)); for LP/HP/BP
-    // For Peaking, it varies. Let's use the generalized one.
+  ScopedNoDenormals() {
+#if defined(__SSE__)
+    mSaved = _mm_getcsr();
+    _mm_setcsr(mSaved | 0x8040); // FTZ | DAZ
+#elif defined(__aarch64__)
+    uint64_t fpcr;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+    mSaved = fpcr;
+    fpcr |= (1ull << 24); // FZ
+    __asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr));
+#endif
   }
-
-  float process(float input) {
-    // 2-pole TPT SVF
-    // Ref: Zavalishin "The Art of VA Filter Design"
-
-    // Damping factor R. Q = 1/(2R) -> R = 1/(2Q)
-    double R = 1.0 / (2.0 * Q);
-
-    // High Pass (12dB/oct)
-    // hp = (vin - (2*R + g)*s1 - s2) / (1 + 2*R*g + g*g)
-    // bp = g * hp + s1
-    // lp = g * bp + s2
-    // s1 = g * hp + bp -> 2*bp - s1 (optimized)
-
-    // Denominator
-    double den = 1.0 + 2.0 * R * g + g * g;
-    double hp = (input - (2.0 * R + g) * s1 - s2) / den;
-    double bp = g * hp + s1;
-    double lp = g * bp + s2;
-
-    // Update states
-    s1 = 2.0 * bp - s1;
-    s2 = 2.0 * lp - s2;
-
-    if (type == HighPass) {
-      return (float)hp;
-    } else if (type == Peaking) {
-      // Peaking: H = 1 + (A^2 - 1) * BP_normalized?
-      // Or H = x + c * BP?
-      // Standard constant-Q peaking TPT:
-      // out = lp + hp + (A*A) * bp / Q ? No.
-
-      // Let's use the normalized bandpass form for peaking:
-      // H_peak = 1 + (A*A - 1) * H_bp
-      // where H_bp = (g/Q * s) / ...
-
-      // Simpler implementation for Peaking in SVF:
-      // mix of Input and Bandpass.
-      // K = A*A - 1.0 (Boost/Cut amount)
-      // With correct gain scaling.
-      // Actually, simpler formula:
-      // y = input + (A*A - 1.0) * bp_normalized
-      // bp_normalized = bp * 2 * R ? (to have 0dB gain at center)
-      // SVF BP transfer at w=wc is 1/(2R). So multiply by 2R.
-
-      double K =
-          std::pow(10.0, std::log10(A * A)) -
-          1.0; // A*A is linear power gain? A is sqrt. A*A is linear gain.
-      // Just use raw linear gain
-      double linearGain = A * A;
-      // Normalize Bandpass to 0dB peak (Peak of raw BP is Q = 1/2R)
-      double bpNorm = bp * 2.0 * R;
-
-      return (float)(input + (linearGain - 1.0) * bpNorm);
-    } else if (type == LowPass) {
-      return (float)lp;
-    }
-
-    return input;
-  }
-
-  void reset() {
-    s1 = 0;
-    s2 = 0;
+  ~ScopedNoDenormals() {
+#if defined(__SSE__)
+    _mm_setcsr((unsigned int)mSaved);
+#elif defined(__aarch64__)
+    uint64_t fpcr = mSaved;
+    __asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr));
+#endif
   }
 
 private:
-  Type type = HighPass;
-  double g = 0.0;
-  double Q = 0.707;
-  double A = 1.0;
-  double s1 = 0.0, s2 = 0.0;
+  uint64_t mSaved = 0;
 };
-class BiquadFilter {
+
+/// One-pole smoother. Settles exactly (no residual drift once on target).
+struct Smoother {
+  float value = 0.0f, target = 0.0f, coef = 0.0f;
+  void prepare(double ms, double sampleRate) {
+    coef = timeCoef(ms, sampleRate);
+  }
+  void set(float t) { target = t; }
+  void snap(float t) { value = target = t; }
+  void snap() { value = target; }
+  inline float next() {
+    value = target + coef * (value - target);
+    if (std::fabs(value - target) < 1.0e-7f)
+      value = target;
+    return value;
+  }
+  bool settled() const { return value == target; }
+};
+
+/// Linear 0..1 fade used to switch modules in and out without clicks.
+struct Fade {
+  float value = 0.0f, target = 0.0f, step = 1.0f;
+  void prepare(double ms, double sampleRate) {
+    step = (float)(1.0 / std::max(1.0, 0.001 * ms * sampleRate));
+  }
+  void set(bool on) { target = on ? 1.0f : 0.0f; }
+  void snap() { value = target; }
+  bool idle() const { return value == 0.0f && target == 0.0f; }
+  bool full() const { return value == 1.0f && target == 1.0f; }
+  inline float next() {
+    if (value < target)
+      value = std::min(target, value + step);
+    else if (value > target)
+      value = std::max(target, value - step);
+    return value;
+  }
+};
+
+/// Equal-power dry/wet gains for a 0..1 mix.
+inline void mixGains(float mix, float &dry, float &wet) {
+  const float a = clampTo(mix, 0.0f, 1.0f) * 1.5707963f;
+  dry = std::cos(a);
+  wet = std::sin(a);
+}
+
+/// Fixed integer delay used to keep bypassed paths time-aligned.
+class FixedDelay {
 public:
-  enum Type { LowShelf, HighShelf, Peaking, LowPass, HighPass };
+  void prepare(int maxDelay) {
+    mBuf.assign((size_t)nextPow2(maxDelay + 2), 0.0f);
+    mMask = (int)mBuf.size() - 1;
+    mWrite = 0;
+  }
+  void reset() { std::fill(mBuf.begin(), mBuf.end(), 0.0f); }
+  inline float process(float x, int delay) {
+    mBuf[(size_t)mWrite] = x;
+    const float y = mBuf[(size_t)((mWrite - delay) & mMask)];
+    mWrite = (mWrite + 1) & mMask;
+    return y;
+  }
 
-  void calculateCoefficients(Type type, double freq, double Q, double dbGain,
-                             double sampleRate) {
-    if (Q < 0.1)
-      Q = 0.1;
+private:
+  std::vector<float> mBuf;
+  int mMask = 0, mWrite = 0;
+};
 
-    double A = std::pow(10.0, dbGain / 40.0);
-    double w0 = 2.0 * kPi * freq / sampleRate;
+// MARK: - Filters
 
-    double alpha = std::sin(w0) / (2.0 * Q);
-    double cosw0 = std::cos(w0);
+/// Zero-delay-feedback state variable filter (trapezoidal / TPT form).
+/// Used for the cut filters and every sidechain: it stays stable and
+/// well-behaved while its cutoff is being moved.
+class SVF {
+public:
+  enum Type { LowPass, HighPass, BandPass };
 
+  void set(Type type, double freq, double q, double sampleRate) {
+    mType = type;
+    freq = clampTo(freq, 5.0, 0.49 * sampleRate);
+    q = std::max(q, 0.05);
+    mG = std::tan(kPi * freq / sampleRate);
+    mK = 1.0 / q;
+    mA1 = 1.0 / (1.0 + mG * (mG + mK));
+    mA2 = mG * mA1;
+    mA3 = mG * mA2;
+  }
+  void reset() { mIc1 = mIc2 = 0.0; }
+
+  inline double process(double x) {
+    const double v3 = x - mIc2;
+    const double v1 = mA1 * mIc1 + mA2 * v3;
+    const double v2 = mIc2 + mA2 * mIc1 + mA3 * v3;
+    mIc1 = 2.0 * v1 - mIc1;
+    mIc2 = 2.0 * v2 - mIc2;
+    switch (mType) {
+    case LowPass:
+      return v2;
+    case HighPass:
+      return x - mK * v1 - v2;
+    default:
+      return mK * v1; // unity gain at the centre frequency
+    }
+  }
+
+  /// All three responses of the same filter at once.
+  inline void processAll(double x, double &low, double &band, double &high) {
+    const double v3 = x - mIc2;
+    const double v1 = mA1 * mIc1 + mA2 * v3;
+    const double v2 = mIc2 + mA2 * mIc1 + mA3 * v3;
+    mIc1 = 2.0 * v1 - mIc1;
+    mIc2 = 2.0 * v2 - mIc2;
+    low = v2;
+    band = mK * v1;
+    high = x - mK * v1 - v2;
+  }
+
+  /// Linear magnitude at `freq`, for response displays.
+  static double magnitude(Type type, double cutoff, double q, double freq,
+                          double sampleRate) {
+    cutoff = clampTo(cutoff, 5.0, 0.49 * sampleRate);
+    freq = clampTo(freq, 0.1, 0.4999 * sampleRate);
+    const double k = 1.0 / std::max(q, 0.05);
+    const double w = std::tan(kPi * freq / sampleRate) /
+                     std::tan(kPi * cutoff / sampleRate);
+    const double re = 1.0 - w * w, im = k * w;
+    const double den = std::sqrt(re * re + im * im);
     switch (type) {
-    case LowShelf: {
-      double sqrtA = std::sqrt(A);
-      b0 = A * ((A + 1) - (A - 1) * cosw0 + 2 * sqrtA * alpha);
-      b1 = 2 * A * ((A - 1) - (A + 1) * cosw0);
-      b2 = A * ((A + 1) - (A - 1) * cosw0 - 2 * sqrtA * alpha);
-      a0 = (A + 1) + (A - 1) * cosw0 + 2 * sqrtA * alpha;
-      a1 = -2 * ((A - 1) + (A + 1) * cosw0);
-      a2 = (A + 1) + (A - 1) * cosw0 - 2 * sqrtA * alpha;
-      break;
+    case LowPass:
+      return 1.0 / den;
+    case HighPass:
+      return w * w / den;
+    default:
+      return k * w / den;
     }
-    case HighShelf: {
-      double sqrtA = std::sqrt(A);
-      b0 = A * ((A + 1) + (A - 1) * cosw0 + 2 * sqrtA * alpha);
-      b1 = -2 * A * ((A - 1) + (A + 1) * cosw0);
-      b2 = A * ((A + 1) + (A - 1) * cosw0 - 2 * sqrtA * alpha);
-      a0 = (A + 1) - (A - 1) * cosw0 + 2 * sqrtA * alpha;
-      a1 = 2 * ((A - 1) - (A + 1) * cosw0);
-      a2 = (A + 1) - (A - 1) * cosw0 - 2 * sqrtA * alpha;
-      break;
-    }
-    case Peaking: {
-      b0 = 1 + alpha * A;
-      b1 = -2 * cosw0;
-      b2 = 1 - alpha * A;
-      a0 = 1 + alpha / A;
-      a1 = -2 * cosw0;
-      a2 = 1 - alpha / A;
-      break;
-    }
-    case LowPass: {
-      b0 = (1 - cosw0) / 2;
-      b1 = 1 - cosw0;
-      b2 = (1 - cosw0) / 2;
-      a0 = 1 + alpha;
-      a1 = -2 * cosw0;
-      a2 = 1 - alpha;
-      break;
-    }
-    case HighPass: {
-      b0 = (1 + cosw0) / 2;
-      b1 = -(1 + cosw0);
-      b2 = (1 + cosw0) / 2;
-      a0 = 1 + alpha;
-      a1 = -2 * cosw0;
-      a2 = 1 - alpha;
-      break;
-    }
-    }
-
-    // Normalize
-    b0 /= a0;
-    b1 /= a0;
-    b2 /= a0;
-    a1 /= a0;
-    a2 /= a0;
-  }
-
-  float process(float input) {
-    double output = b0 * input + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-    x2 = x1;
-    x1 = input;
-    y2 = y1;
-    y1 = output;
-    return (float)output;
-  }
-
-  void reset() { x1 = x2 = y1 = y2 = 0; }
-
-private:
-  double b0 = 0, b1 = 0, b2 = 0, a0 = 1.0, a1 = 0, a2 = 0;
-  double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-};
-
-// --- Auto Level (AGC) ---
-class AutoLevel {
-public:
-  void setParameters(double targetDb, double rangeDb, double speed,
-                     double sampleRate) {
-    targetLevel = pow(10.0, targetDb / 20.0);
-    maxGain = pow(10.0, rangeDb / 20.0);
-    // Speed 0-100% maps to attack/release times
-    double attackMs = 1000.0 - (speed * 9.0); // 100ms to 1000ms
-    double releaseMs = attackMs * 2.0;
-
-    attackCoef = exp(-1.0 / (sampleRate * attackMs / 1000.0));
-    releaseCoef = exp(-1.0 / (sampleRate * releaseMs / 1000.0));
-  }
-
-  void setGainOffset(double db) {
-    externalGainDb = db;
-    useExternalGain = true;
-  }
-
-  float process(float input) {
-    // If CrossNormalizer is driving, we use the external gain target
-    // but strictly smoothing it would be better.
-    // For now, we mix it or use it.
-    // If useExternalGain, we ignore the internal envelope's gain calculation?
-    // The prompt says "AutoLevel Gain" from Normalizer is the *Gain to apply*.
-
-    if (useExternalGain) {
-      double targetG = pow(10.0, externalGainDb / 20.0);
-      // Smooth the transition to the externally commanded gain
-      // reusing attackCoef (or a fixed fast smoothing)
-      currentGain = attackCoef * (currentGain - targetG) + targetG;
-      return input * (float)currentGain;
-    }
-
-    double absInput = fabs(input);
-
-    // Envelope follower
-    if (absInput > envelope)
-      envelope = attackCoef * (envelope - absInput) + absInput;
-    else
-      envelope = releaseCoef * (envelope - absInput) + absInput;
-
-    if (envelope < 0.0001)
-      return input;
-
-    // Calculate required gain to hit target
-    double currentDb = 20.0 * log10(envelope);
-    double targetDbVal = 20.0 * log10(targetLevel);
-    double gainDb = targetDbVal - currentDb;
-
-    // Clamp gain
-    if (gainDb > 20.0 * log10(maxGain))
-      gainDb = 20.0 * log10(maxGain);
-    if (gainDb < -20.0 * log10(maxGain))
-      gainDb = -20.0 * log10(maxGain);
-
-    double gain = pow(10.0, gainDb / 20.0);
-
-    return input * gain;
   }
 
 private:
-  double targetLevel = 0.5;
-  double maxGain = 2.0;
-  double attackCoef = 0.0;
-  double releaseCoef = 0.0;
-  double envelope = 0.0;
-
-  // CrossNormalizer Support
-  double externalGainDb = 0.0;
-  bool useExternalGain = false;
-  double currentGain = 1.0;
+  Type mType = LowPass;
+  double mG = 0.0, mK = 1.0, mA1 = 0.0, mA2 = 0.0, mA3 = 0.0;
+  double mIc1 = 0.0, mIc2 = 0.0;
 };
 
-// --- Noise Gate (Intelligent w/ Hysteresis) ---
-class NoiseGate {
-public:
-  void setParameters(double thresholdDb, double rangeDb, double attackMs,
-                     double holdMs, double releaseMs, double hysteresisDb,
-                     double sampleRate) {
-    this->openThreshold = pow(10.0, thresholdDb / 20.0);
-    this->closeThreshold = pow(10.0, (thresholdDb - hysteresisDb) / 20.0);
+struct BiquadCoefs {
+  double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
 
-    // Range: -80dB to 0dB.
-    // If range is -20dB, gain factor is 0.1.
-    this->rangeFactor = pow(10.0, rangeDb / 20.0);
-
-    // Time constants
-    this->attackCoeff = exp(-1.0 / (sampleRate * attackMs / 1000.0));
-    this->releaseCoeff = exp(-1.0 / (sampleRate * releaseMs / 1000.0));
-
-    this->holdSamples = (int)(holdMs / 1000.0 * sampleRate);
+  double magnitude(double freq, double sampleRate) const {
+    const double w = 2.0 * kPi * freq / sampleRate;
+    const double c1 = std::cos(w), s1 = std::sin(w);
+    const double c2 = std::cos(2.0 * w), s2 = std::sin(2.0 * w);
+    const double nr = b0 + b1 * c1 + b2 * c2, ni = -(b1 * s1 + b2 * s2);
+    const double dr = 1.0 + a1 * c1 + a2 * c2, di = -(a1 * s1 + a2 * s2);
+    return std::sqrt((nr * nr + ni * ni) / (dr * dr + di * di));
   }
-
-  float process(float input) {
-    float absInput = fabs(input);
-
-    // Envelope Follower (Decoupled)
-    if (absInput > envelope)
-      envelope = attackCoeff * (envelope - absInput) + absInput;
-    else
-      envelope = releaseCoeff * (envelope - absInput) + absInput;
-
-    // State Machine
-    if (isGateOpen) {
-      if (envelope < closeThreshold) {
-        // Should close, check hold
-        if (holdCounter >= holdSamples) {
-          isGateOpen = false;
-        } else {
-          holdCounter++;
-        }
-      } else {
-        // Signal is strong, reset hold
-        holdCounter = 0;
-      }
-    } else {
-      // Gate Closed
-      if (envelope > openThreshold) {
-        isGateOpen = true;
-        holdCounter = 0;
-      }
-    }
-
-    // Apply Gain
-    // Smooth transition?
-    // Logic: if Open, gain = 1.0. If Closed, gain = rangeFactor.
-    // Needs smoothing to avoid clicks.
-    // We use a separate 'gainEnvelope' for the actual VCA
-
-    double targetGain = isGateOpen ? 1.0 : rangeFactor;
-
-    // Attack/Release for the gain element itself (smoothing)
-    // Use fixed fast smoothing or reuse attack/release params?
-    // Prompt says "Release: The speed at which the signal fades to the Range
-    // level" So we smooth the gain change.
-    if (targetGain > currentGain)
-      currentGain =
-          attackCoeff * (currentGain - targetGain) + targetGain; // Opening
-    else
-      currentGain =
-          releaseCoeff * (currentGain - targetGain) + targetGain; // Closing
-
-    return input * (float)currentGain;
-  }
-
-  bool isOpen() const { return isGateOpen; }
-
-private:
-  double openThreshold = 0.0;
-  double closeThreshold = 0.0;
-  double rangeFactor = 0.0;
-  double attackCoeff = 0.0;
-  double releaseCoeff = 0.0;
-
-  double envelope = 0.0;
-  double currentGain = 0.0;
-
-  bool isGateOpen = false;
-  int holdSamples = 0;
-  int holdCounter = 0;
 };
 
-// --- Deesser ---
-class Deesser {
-public:
-  void setParameters(double thresholdDb, double frequency, double rangeDb,
-                     double ratio, double sampleRate) {
-    this->threshold = pow(10.0, thresholdDb / 20.0);
-    this->ratio = ratio;
-    this->maxAttenuation = pow(10.0, rangeDb / 20.0); // e.g. -6dB = 0.5
+/// EQ band designs whose magnitude matches the analog prototype all the way
+/// to Nyquist. A plain bilinear design squeezes ("cramps") bells and shelves
+/// in the top octave at 44.1/48 kHz, which is exactly where a vocal "air"
+/// boost lives. Here the poles come from the impulse-invariant mapping and
+/// the zeros are solved so the response is exact at DC, at the band's own
+/// frequency and at Nyquist (after M. Vicanek, "Matched Second Order Digital
+/// Filters").
+namespace eqdesign {
 
-    // Split Band Architecture:
-    // Use LowPass for crossover.
-    // LowBand = LPF(Input)
-    // HighBand = Input - LowBand
-    crossoverFilter.calculateCoefficients(BiquadFilter::LowPass, frequency,
-                                          0.707, 0.0, sampleRate);
+enum BandType { Bell, LowShelf, HighShelf };
 
-    // Timing
-    attack = exp(-1.0 / (sampleRate * 0.5 / 1000.0));   // 0.5ms fast attack
-    release = exp(-1.0 / (sampleRate * 50.0 / 1000.0)); // 50ms
+struct Analog {
+  double n2, n1, n0; // numerator   n2 s^2 + n1 s + n0
+  double wp, qp;     // denominator s^2 + (wp/qp) s + wp^2
+  double mag2(double w) const {
+    const double nr = n0 - n2 * w * w, ni = n1 * w;
+    const double dr = wp * wp - w * w, di = wp * w / qp;
+    return (nr * nr + ni * ni) / (dr * dr + di * di);
   }
+};
 
-  float process(float input) {
-    // Split
-    float lowBand = crossoverFilter.process(input);
-    float highBand = input - lowBand;
+inline Analog prototype(BandType type, double w0, double q, double gainDb) {
+  const double A = std::pow(10.0, gainDb / 40.0);
+  const double sA = std::sqrt(A);
+  switch (type) {
+  case LowShelf:
+    return {1.0, sA * w0 / q, A * w0 * w0, w0 / sA, q};
+  case HighShelf:
+    return {A * A, A * sA * w0 / q, A * w0 * w0, w0 * sA, q};
+  default:
+    return {1.0, A * w0 / q, w0 * w0, w0, A * q};
+  }
+}
 
-    // Detect on High Band
-    double absHigh = fabs(highBand);
+inline BiquadCoefs design(BandType type, double freq, double q, double gainDb,
+                          double sampleRate) {
+  BiquadCoefs c;
+  if (std::fabs(gainDb) < 1.0e-4)
+    return c; // exactly flat
+  freq = clampTo(freq, 10.0, 0.45 * sampleRate);
+  q = clampTo(q, 0.1, 10.0);
+  const double w0 = 2.0 * kPi * freq / sampleRate;
 
-    // Envelope
-    if (absHigh > envelope)
-      envelope = attack * (envelope - absHigh) + absHigh;
-    else
-      envelope = release * (envelope - absHigh) + absHigh;
+  // Design whichever of boost/cut keeps the poles low and sharp (that is the
+  // case the pole mapping is accurate for) and invert it for the other. The
+  // sections are minimum phase, so the inverse is stable, and boost and cut
+  // become exact mirror images of each other.
+  const bool designCut = (type == HighShelf);
+  const bool invert = designCut ? gainDb > 0.0 : gainDb < 0.0;
+  const Analog p =
+      prototype(type, w0, q, designCut ? -std::fabs(gainDb) : std::fabs(gainDb));
 
-    // Gain reduction
-    double gain = 1.0;
-    if (envelope > threshold) {
-      gain = pow(envelope / threshold, 1.0 / ratio - 1.0);
-    }
+  // Poles: impulse invariance.
+  const double d = 1.0 / (2.0 * p.qp);
+  const double e = std::exp(-d * p.wp);
+  c.a1 = (d <= 1.0)
+             ? -2.0 * e * std::cos(std::sqrt(1.0 - d * d) * p.wp)
+             : -2.0 * e * std::cosh(std::sqrt(d * d - 1.0) * p.wp);
+  c.a2 = e * e;
 
-    // Range Check
-    if (gain < maxAttenuation)
-      gain = maxAttenuation;
+  // Zeros: match |H|^2 at DC, at w0 and at Nyquist.
+  const double A0 = (1.0 + c.a1 + c.a2) * (1.0 + c.a1 + c.a2);
+  const double A1 = (1.0 - c.a1 + c.a2) * (1.0 - c.a1 + c.a2);
+  const double A2 = -4.0 * c.a2;
+  const double phi1 = std::sin(0.5 * w0) * std::sin(0.5 * w0);
+  const double phi0 = 1.0 - phi1;
+  const double phi2 = 4.0 * phi0 * phi1;
+  const double B0 = A0 * p.mag2(0.0);
+  const double B1 = A1 * p.mag2(kPi);
+  double B2 = (p.mag2(w0) * (A0 * phi0 + A1 * phi1 + A2 * phi2) - B0 * phi0 -
+               B1 * phi1) /
+              phi2;
+  const double sB0 = std::sqrt(std::max(B0, 0.0));
+  const double sB1 = std::sqrt(std::max(B1, 0.0));
+  const double W = 0.5 * (sB0 + sB1);
+  B2 = std::max(B2, -W * W); // keep the zeros realisable
+  c.b0 = 0.5 * (W + std::sqrt(W * W + B2));
+  c.b1 = 0.5 * (sB0 - sB1);
+  c.b2 = (c.b0 > 1.0e-12) ? -B2 / (4.0 * c.b0) : 0.0;
 
-    // Apply GR to HighBand only
-    float processedHigh = highBand * gain;
+  if (invert) {
+    BiquadCoefs inv;
+    inv.b0 = 1.0 / c.b0;
+    inv.b1 = c.a1 / c.b0;
+    inv.b2 = c.a2 / c.b0;
+    inv.a1 = c.b1 / c.b0;
+    inv.a2 = c.b2 / c.b0;
+    return inv;
+  }
+  return c;
+}
 
-    // Sum back
-    return lowBand + processedHigh;
+} // namespace eqdesign
+
+/// Biquad section, transposed direct form II.
+class Biquad {
+public:
+  BiquadCoefs coefs;
+  void reset() { mZ1 = mZ2 = 0.0; }
+  inline double process(double x) {
+    const double y = coefs.b0 * x + mZ1;
+    mZ1 = coefs.b1 * x - coefs.a1 * y + mZ2;
+    mZ2 = coefs.b2 * x - coefs.a2 * y;
+    return y;
   }
 
 private:
-  BiquadFilter crossoverFilter;
-  double threshold = 0.5;
-  double ratio = 5.0;
-  double maxAttenuation = 0.5;
-  double envelope = 0.0;
-  double attack = 0.0;
-  double release = 0.0;
+  double mZ1 = 0.0, mZ2 = 0.0;
 };
 
-// --- FET Compressor (AIV 76) ---
-class FETCompressor {
+// MARK: - Oversampling
+
+/// One 2x stage built on a linear-phase half-band FIR. Half of a half-band
+/// filter's taps are zero, so only the other half is ever multiplied.
+class HalfbandStage {
 public:
-  void setParameters(double inputDb, double ratio, double attackMs,
-                     double releaseMs, double makeupDb, double sampleRate) {
-    // 1. Input Drive (Gain before detector)
-    // Range is -48 to +12 usually.
-    this->inputGain = pow(10.0, inputDb / 20.0);
-
-    // 2. Ratio
-    this->ratio = ratio;
-
-    // 3. Time Constants (Microseconds for Attack)
-    // Attack: 20us to 800us.
-    // Physics: tau = -1 / (fs * ln(1 - 0.632))
-    // Formula from prompt: exp(-1 / (time * sampleRate))
-    // Note: time in seconds.
-    this->attackCoeff = exp(-1.0 / (sampleRate * attackMs / 1000.0));
-
-    // Release: 50ms to 1100ms
-    this->releaseCoeff = exp(-1.0 / (sampleRate * releaseMs / 1000.0));
-
-    // 4. Makeup
-    if (autoMakeup) {
-      // Auto-Makeup Physics:
-      // Theoretical attenuation at 0dB input:
-      // A = (0 - Threshold) * (1 - 1/Ratio)
-      // Makeup = -A
-      double tDb = 20.0 * log10(threshold);
-      double attenuationDb = (0.0 - tDb) * (1.0 - 1.0 / ratio);
-      this->makeupGain = pow(10.0, attenuationDb / 20.0);
-    } else {
-      this->makeupGain = pow(10.0, makeupDb / 20.0);
+  /// `numTaps` must be of the form 4k + 3.
+  void design(int numTaps, double attenuationDb) {
+    mM = (numTaps - 1) / 2;
+    const int L = (numTaps + 1) / 2;
+    mCoefs.assign((size_t)L, 0.0f);
+    const double beta = attenuationDb > 50.0
+                            ? 0.1102 * (attenuationDb - 8.7)
+                            : 0.5842 * std::pow(attenuationDb - 21.0, 0.4) +
+                                  0.07886 * (attenuationDb - 21.0);
+    std::vector<double> h((size_t)L);
+    double sum = 0.0;
+    for (int i = 0; i < L; ++i) {
+      const int n = 2 * i;
+      const double x = 0.5 * (n - mM);
+      const double sinc = std::sin(kPi * x) / (kPi * x);
+      const double r = (double)(n - mM) / (double)mM;
+      const double win =
+          bessel0(beta * std::sqrt(std::max(0.0, 1.0 - r * r))) / bessel0(beta);
+      h[(size_t)i] = 0.5 * sinc * win;
+      sum += h[(size_t)i];
     }
-  }
-
-  void setAutoMakeup(bool enabled) { this->autoMakeup = enabled; }
-  void setThresholdOffset(double db) { this->thresholdOffsetDb = db; }
-
-  float process(float input) {
-    // Apply Input Drive
-    float drivenSignal = input * inputGain;
-    float absInput = fabs(drivenSignal);
-
-    // Apply Threshold Offset from CrossNormalizer (inverse to AutoLevel gain)
-    // If AutoLevel adds gain (+dB), we raise threshold (+dB) so compression
-    // amount stays consistent
-    double effectiveThreshold = threshold * pow(10.0, thresholdOffsetDb / 20.0);
-
-    // Envelope
-    if (absInput > envelope)
-      envelope = attackCoeff * (envelope - absInput) + absInput;
-    else
-      envelope = releaseCoeff * (envelope - absInput) + absInput;
-
-    // Gain Reduction
-    double gain = 1.0;
-    if (envelope > effectiveThreshold) {
-      // Gain reduction formula
-      // GR = (env / thresh) ^ (1/R - 1)
-      gain = pow(envelope / effectiveThreshold, 1.0 / ratio - 1.0);
-    }
-
-    // Apply GR to the driven signal (or original? Standard 1176: Input gain IS
-    // the volume knob) So output is drivenSignal * gain * makeup.
-    return (float)(drivenSignal * gain * makeupGain);
-  }
-
-private:
-  double inputGain = 1.0;
-  double threshold = 0.1; // -20dB
-  double ratio = 4.0;
-  double attackCoeff = 0.0;
-  double releaseCoeff = 0.0;
-  double makeupGain = 1.0;
-  double envelope = 0.0;
-  bool autoMakeup = false;
-  double thresholdOffsetDb = 0.0;
-};
-
-// --- True Peak Limiter (Lookahead + Sinc) ---
-// Research: 11.2 Inter-Sample Peak Detection
-// Uses 4x Oversampling (Sinc Interpolation) to detect True Peaks.
-// Uses Lookahead Buffer to catch transients before they clip.
-class TruePeakLimiter {
-public:
-  TruePeakLimiter() {
-    buffer.resize(4096, 0.0f); // Max ~90ms at 44.1k
-  }
-
-  void setParameters(double ceilingDb, double lookaheadMs, double releaseMs,
-                     double sampleRate) {
-    this->ceiling = pow(10.0, ceilingDb / 20.0);
-
-    int lookaheadSamples = (int)(lookaheadMs / 1000.0 * sampleRate);
-    if (lookaheadSamples < 1)
-      lookaheadSamples = 1;
-    this->lookaheadDelay = lookaheadSamples;
-
-    this->releaseCoeff = exp(-1.0 / (sampleRate * releaseMs / 1000.0));
-  }
-
-  float process(float input) {
-    // 1. Write to Lookahead Buffer
-    buffer[writeIndex] = input;
-
-    // 2. Read Delayed Output (Audio Path)
-    int readIndex = writeIndex - lookaheadDelay;
-    if (readIndex < 0)
-      readIndex += buffer.size();
-    float delayedOutput = buffer[readIndex];
-
-    // 3. Detect True Peak in Sidechain (Scanning ahead)
-    // We scan the 'input' (which is 'lookaheadDelay' samples in the future
-    // relative to output) AND its neighbors for ISP. Simplified 4x oversampling
-    // check: A true 4x sinc is expensive. Fast approximation: Check current
-    // sample and mid-points using polynomial.
-
-    // For strict True Peak, we should upsample.
-    // Here we use a conservative 4-point cubic measurement of the *current*
-    // input to estimate if a peak exists between samples. Ideally we check the
-    // buffer around 'writeIndex'.
-
-    float maxPeak = fabs(input);
-
-    // Check 3 points back for interpolation context
-    int i0 = writeIndex - 3;
-    if (i0 < 0)
-      i0 += buffer.size();
-    float y0 = buffer[i0];
-
-    int i1 = writeIndex - 2;
-    if (i1 < 0)
-      i1 += buffer.size();
-    float y1 = buffer[i1];
-
-    int i2 = writeIndex - 1;
-    if (i2 < 0)
-      i2 += buffer.size();
-    float y2 = buffer[i2];
-
-    float y3 = input; // current
-
-    // Cubic Interpolation to find peaks between y1 and y2
-    // Detect inter-sample peak:
-    // Simple heuristic: if y1 and y2 are both high, check midpoint.
-    // Midpoint (0.5) via cubic:
-    // c0*y0 + c1*y1 + c2*y2 + c3*y3 (with d=0.5)
-    // coeffs for d=0.5: -0.0625, 0.5625, 0.5625, -0.0625
-    float mid = -0.0625f * y0 + 0.5625f * y1 + 0.5625f * y2 - 0.0625f * y3;
-    if (fabs(mid) > maxPeak)
-      maxPeak = fabs(mid);
-
-    // 4. Update Gain Reduction Envelope
-    // Attack is instant (0ms) relative to the lookahead.
-    // Actually, attack time = lookahead time.
-    // We map the peak to the delayed signal?
-    // Standard Lookahead Limiter:
-    // Peak is detected 'lookahead' samples ahead.
-    // Target Gain = Ceiling / Peak.
-    // if Peak > Ceiling, Gain < 1.0.
-    // We smooth this target gain over the lookahead window?
-    // Or simply:
-
-    double targetGain = 1.0;
-    if (maxPeak > ceiling) {
-      targetGain = ceiling / maxPeak;
-    }
-
-    // Release Logic
-    if (targetGain < envelope) {
-      // Attack (Instant/Fast)
-      envelope = targetGain;
-    } else {
-      // Release (Slow recovery)
-      envelope = releaseCoeff * (envelope - targetGain) + targetGain;
-    }
-
-    // 5. Apply Gain to *Delayed* Output
-    // Note: The envelope calculated from 'input' (future) is applied to
-    // 'delayedOutput' (now). This effectively aligns the gain reduction with
-    // the transient. Wait, if we detect a peak NOW (in input), we need to
-    // reduce gain NOW? No, the peak is in the future relative to the output. So
-    // we need to delay the control signal? Or is the envelope *already*
-    // applying to the future? Standard: Buffer audio. Derive gain from Input
-    // (Future). Smooth gain. Apply smoothed gain to Delayed Audio. This means
-    // the gain dips *before* the transient arrives at the output.
-
-    // The release needs to be correct.
-    // Let's us a simple "Hold" on the gain for lookahead samples?
-
-    // Simply applying the envelope derived from Input to DelayedOutput works
-    // if the attack time matches the lookahead.
-    // If we set envelope = targetGain immediately, the gain drops *lookahead*
-    // samples early. This is a "pre-attack". Perfect.
-
-    float out = delayedOutput * (float)envelope;
-
-    writeIndex++;
-    if (writeIndex >= buffer.size())
-      writeIndex = 0;
-
-    return out;
-  }
-
-private:
-  std::vector<float> buffer;
-  int writeIndex = 0;
-  int lookaheadDelay = 88; // 2ms at 44.1k
-  double ceiling = 1.0;
-  double releaseCoeff = 0.0;
-  double envelope = 1.0;
-};
-
-// --- Delay Line (Lagrange Interpolation) ---
-// Research: 10.1 Delay Interpolation Physics
-// 4th-order Lagrange Interpolation prevents "zipper noise" and aliasing
-// during time modulation (tape echo effects).
-class DelayLine {
-public:
-  void setParameters(double timeSec, double feedback, double mix,
-                     double sampleRate) {
-    this->targetDelay = timeSec * sampleRate;
-    this->feedback = feedback / 100.0;
-    this->mix = mix / 100.0;
-
-    // Smooth delay time changes
-    if (currentDelay == 0)
-      currentDelay = targetDelay;
-
-    if (buffer.size() != (int)(sampleRate * 2.0)) { // Max 2 sec buffer
-      buffer.resize((int)(sampleRate * 2.0), 0);
-    }
-  }
-
-  float process(float input) {
-    if (buffer.empty())
-      return input;
-
-    // Smooth delay time (Simple LPF on the delay time itself)
-    currentDelay = 0.999 * currentDelay + 0.001 * targetDelay;
-
-    // 4th-Order Lagrange Interpolation
-    // We need 4 points around the fractional delay.
-    // readPos = writeIndex - currentDelay
-    double readPos = writeIndex - currentDelay;
-    while (readPos < 0)
-      readPos += buffer.size();
-    while (readPos >= buffer.size())
-      readPos -= buffer.size();
-
-    int i = (int)readPos;
-    double frac = readPos - i;
-
-    // Indices for 4 points: i-1, i, i+1, i+2
-    // Optimizing relative to 'i' being the floor.
-    // Actually standard Lagrange 4-point usually takes y[n-1], y[n], y[n+1],
-    // y[n+2] relative to the fractional position? Let's treat 'frac' as delta
-    // from sample 'i'. We need indices: i-1, i, i+1, i+2
-
-    int i0 = i - 1;
-    int i1 = i;
-    int i2 = i + 1;
-    int i3 = i + 2;
-
-    // Wrap indices
-    if (i0 < 0)
-      i0 += buffer.size();
-    if (i1 >= buffer.size())
-      i1 -= buffer.size();
-    if (i2 >= buffer.size())
-      i2 -= buffer.size();
-    if (i3 >= buffer.size())
-      i3 -= buffer.size();
-
-    float y0 = buffer[i0];
-    float y1 = buffer[i1];
-    float y2 = buffer[i2];
-    float y3 = buffer[i3];
-
-    // Lagrange Coefficients (4th order / Cubic)
-    // d = frac (0..1)
-    // Common coefficients for cubic Lagrange:
-    // c0 = -d * (d-1) * (d-2) / 6
-    // c1 = (d+1) * (d-1) * (d-2) / 2
-    // c2 = -(d+1) * d * (d-2) / 2
-    // c3 = (d+1) * d * (d-1) / 6
-
-    double d = frac;
-    double c0 = -d * (d - 1.0) * (d - 2.0) / 6.0;
-    double c1 = (d + 1.0) * (d - 1.0) * (d - 2.0) / 2.0;
-    double c2 = -(d + 1.0) * d * (d - 2.0) / 2.0;
-    double c3 = (d + 1.0) * d * (d - 1.0) / 6.0;
-
-    float delayed = (float)(c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3);
-
-    float nextInput = input + delayed * feedback;
-
-    // Soft Clip Feedback to prevent explosion
-    if (nextInput > 2.0f)
-      nextInput = 2.0f;
-    if (nextInput < -2.0f)
-      nextInput = -2.0f;
-
-    buffer[writeIndex] = nextInput;
-    writeIndex++;
-    if (writeIndex >= buffer.size())
-      writeIndex = 0;
-
-    return input * (1.0 - mix) + delayed * mix;
-  }
-
-private:
-  std::vector<float> buffer;
-  int writeIndex = 0;
-  double targetDelay = 0;
-  double currentDelay = 0;
-  double feedback = 0, mix = 0;
-};
-
-// --- Saturator ---
-class Saturator {
-public:
-  void setParameters(double drive, double type, double sampleRate) {
-    this->drive = 1.0 + (drive / 10.0); // 1.0 to 11.0 range approx
-    this->type = (int)type;
-
-    // Sandwich Distortion Filters
-    // Pre: Cut Screech frequencies (-6dB High Shelf @ 4k)
-    mPreTone.calculateCoefficients(BiquadFilter::HighShelf, 4000.0, 0.707, -6.0,
-                                   sampleRate);
-    // Post: Boost back (+6dB High Shelf @ 4k)
-    mPostTone.calculateCoefficients(BiquadFilter::HighShelf, 4000.0, 0.707, 6.0,
-                                    sampleRate);
-  }
-
-  void setDriveScale(double scale) { this->driveScale = scale; }
-
-  float process(float input) {
-    // 1. Pre-Tone
-    float pre = mPreTone.process(input);
-
-    // 2. Saturate
-    float x = pre * drive * driveScale;
-
-    if (type == 0) { // Soft Clip (Tape-ish)
-      if (x > 1.0f)
-        x = 1.0f;
-      else if (x < -1.0f)
-        x = -1.0f;
-      else
-        x = x - (x * x * x) / 3.0f;
-    } else { // Hard Clip (Tube-ish / Fuzz)
-      x = std::tanh(x);
-    }
-
-    // 3. Post-Tone
-    return mPostTone.process(x);
-  }
-
-private:
-  double drive = 1.0;
-  double driveScale = 1.0;
-  int type = 0;
-  BiquadFilter mPreTone;
-  BiquadFilter mPostTone;
-};
-
-// --- Pitch Shifter (Granular) ---
-class PitchShifter {
-public:
-  void setParameters(double amount, double speedPct, double sampleRate) {
-    double semitones = (amount - 50.0) / 50.0 * 12.0;
-    this->pitchRatio = pow(2.0, semitones / 12.0);
-    this->sampleRate = sampleRate;
-
-    int bufSize = (int)(sampleRate * 0.2); // 200ms
-    if (buffer.size() != bufSize) {
-      buffer.resize(bufSize, 0);
-    }
-
-    // Map speed (0-100) to window size (100ms - 10ms)
-    // Slower Speed = Larger Window (Smoother)
-    // Faster Speed = Smaller Window (Choppy/Fast)
-    // 0 -> 100ms, 100 -> 10ms
-    double targetMs = 100.0 - (speedPct * 0.9);
-    if (targetMs < 10.0)
-      targetMs = 10.0;
-
-    windowSize = (int)(sampleRate * targetMs / 1000.0);
-    if (windowSize > bufSize)
-      windowSize = bufSize;
-  }
-
-  float process(float input) {
-    if (buffer.empty())
-      return input;
-
-    buffer[writeIndex] = input;
-
-    double delay1 = phase;
-    double delay2 = phase + (windowSize / 2.0);
-    if (delay2 >= windowSize)
-      delay2 -= windowSize;
-
-    float out1 = readBuffer(delay1);
-    float out2 = readBuffer(delay2);
-
-    float env1 = 1.0f - fabs(2.0f * (float)phase / windowSize - 1.0f);
-
-    float output = out1 * env1 + out2 * (1.0f - env1);
-
-    phase += (1.0 - pitchRatio);
-    if (phase >= windowSize)
-      phase -= windowSize;
-    if (phase < 0)
-      phase += windowSize;
-
-    writeIndex++;
-    if (writeIndex >= buffer.size())
-      writeIndex = 0;
-
-    return output;
-  }
-
-private:
-  float readBuffer(double delaySamples) {
-    double readPos = writeIndex - delaySamples;
-    while (readPos < 0)
-      readPos += buffer.size();
-    while (readPos >= buffer.size())
-      readPos -= buffer.size();
-
-    int i = (int)readPos;
-    double f = readPos - i;
-    int i2 = i + 1;
-    if (i2 >= buffer.size())
-      i2 = 0;
-
-    return buffer[i] * (1.0 - f) + buffer[i2] * f;
-  }
-
-  std::vector<float> buffer;
-  int writeIndex = 0;
-  double phase = 0;
-  int windowSize = 0;
-  double pitchRatio = 1.0;
-  double sampleRate = 44100;
-};
-
-// --- FDN Reverb (8x8 Hadamard) ---
-// Research: 10.2 Feedback Delay Networks (FDN)
-// Uses an 8x8 Hadamard Matrix for maximum diffusion and unitary energy
-// preservation. Prime number delay lengths prevent resonant modes.
-class FDNReverb {
-public:
-  FDNReverb() {
-    // Prime number delays for 44.1kHz (approx 25ms to 90ms)
-    // Scaled by size parameter later.
-    baseDelays = {1117, 1361, 1613, 1933, 2273, 2663, 3167, 3943};
-
-    delayLines.resize(8);
-    // Buffer size generous enough for modulation
-    for (int i = 0; i < 8; i++) {
-      delayLines[i].resize(8192, 0); // ~180ms max
-    }
-
-    // Feedback buffer
-    feedbackBuffer.resize(8, 0.0f);
-    outputs.resize(8, 0.0f);
-
-    // LowPass states for damping
-    lpStates.resize(8, 0.0f);
-  }
-
-  void setParameters(double size, double damp, double mix, double sampleRate) {
-    this->mix = mix / 100.0;
-
-    // Size scales the delay lines
-    // size 0-100. 50 is nominal.
-    double sizeFactor = 0.5 + (size / 100.0); // 0.5x to 1.5x
-
-    for (int i = 0; i < 8; i++) {
-      currentDelays[i] = (int)(baseDelays[i] * sizeFactor);
-      // Safety clamp
-      if (currentDelays[i] >= 8192)
-        currentDelays[i] = 8191;
-    }
-
-    // Damping (LowPass in feedback)
-    // Damp 0-100 -> Cutoff freq high to low
-    // simple one-pole coef: y = x + coef * (last_y - x) -> y = x(1-c) + last*c
-    // ? Or y = y + c * (x - y) Higher damp = lower cutoff = higher coef (if
-    // coef 0 is no filtering) 0 -> 0.0 (open) 100 -> 0.4 (quite muffled loops)
-    this->dampCoef = damp / 250.0;
-
-    // RT60 roughly controlled by feedback gain
-    // T60 = -3 * Delay / log(gain)
-    // We want long tails. Gain close to 1.0.
-    // Let's map size/decay to feedback gain.
-    // We'll use a fixed high gain for the "matrix" and attenuation via
-    // damp/decay. Actually usually there is a decay param. Let's assume 'size'
-    // acts as decay time in this simplified model, or we add a decay param if
-    // needed. Prompt says "Reverb Decay" is a param. Oh wait, setParameters has
-    // size, damp, mix. Check AIVDSPKernel.hpp calls. It passes reverbSize,
-    // reverbDamp, reverbMix. Wait, prompt 10.3 says Reverb Decay (RT60) is a
-    // param. But AIVDSPKernelAdapter enum has ReverbSize, ReverbDamp,
-    // ReverbMix. I will use 'size' to derive feedback gain to approximate
-    // decay.
-
-    // Map size (0-100) to feedback (0.8 to 0.99)
-    this->feedbackGain = 0.80 + (size / 100.0) * 0.19;
-  }
-
-  float process(float input) {
-    // 1. Input into all delay lines
-    // 2. Read from delay lines
-    // 3. Hadamard Mix
-    // 4. Feedback with Damping
-
-    float outSum = 0.0f;
-
-    for (int i = 0; i < 8; i++) {
-      // Read ptr
-      int readIdx = indices[i] - currentDelays[i];
-      if (readIdx < 0)
-        readIdx += delayLines[i].size();
-
-      float delayed = delayLines[i][readIdx];
-      outputs[i] = delayed;
-      outSum += delayed;
-    }
-
-    // Hadamard Matrix 8x8 Fast Transform
-    // Recursive structure:
-    // H1 = [1]
-    // H2 = [1 1; 1 -1]
-    // ...
-    // Standard unnormalized Hadamard creates gain of sqrt(8). We must normalize
-    // by 1/sqrt(8).
-
-    // Copy outputs to temp for matrix op
-    float h[8];
-    for (int i = 0; i < 8; i++)
-      h[i] = outputs[i];
-
-    // Fast Walsh-Hadamard Transform logic for 8 elements
-    // Stage 1
-    // 0+1, 0-1, 2+3, 2-3...
-    float s1[8];
-    for (int i = 0; i < 8; i += 2) {
-      s1[i] = h[i] + h[i + 1];
-      s1[i + 1] = h[i] - h[i + 1];
-    }
-
-    // Stage 2
-    // 0+2, 1+3, 0-2, 1-3... (group 4)
-    // Actually standard butterfly:
-    // For size 4:
-    // S2[0] = S1[0] + S1[2]
-    // S2[1] = S1[1] + S1[3]
-    // S2[2] = S1[0] - S1[2]
-    // S2[3] = S1[1] - S1[3]
-    // Same for 4-7
-    float s2[8];
-    for (int offset = 0; offset < 8; offset += 4) {
-      s2[offset + 0] = s1[offset + 0] + s1[offset + 2];
-      s2[offset + 1] = s1[offset + 1] + s1[offset + 3];
-      s2[offset + 2] = s1[offset + 0] - s1[offset + 2];
-      s2[offset + 3] = s1[offset + 1] - s1[offset + 3];
-    }
-
-    // Stage 3 (Final for 8)
-    float s3[8]; // Result
-    for (int i = 0; i < 4; i++) {
-      s3[i] = s2[i] + s2[i + 4];
-      s3[i + 4] = s2[i] - s2[i + 4];
-    }
-
-    // Normalize (1/sqrt(8) approx 0.3535)
-    float norm = 0.35355f;
-
-    // Feedback Loop
-    for (int i = 0; i < 8; i++) {
-      float mixed = s3[i] * norm;
-
-      // Damping (One-pole LowPass)
-      // y[n] = x[n] * (1-d) + y[n-1] * d
-      lpStates[i] = mixed * (1.0 - dampCoef) + lpStates[i] * dampCoef;
-      float damped = lpStates[i];
-
-      // Sum Input + Feedback
-      // Input injected into all lines (or specific ones?)
-      // Standard FDN: Input + Feedback -> Delay
-      float next = input + damped * feedbackGain;
-
-      // Soft clip safety
-      if (next > 2.0f)
-        next = 2.0f;
-      else if (next < -2.0f)
-        next = -2.0f;
-
-      // Write
-      delayLines[i][indices[i]] = next;
-
-      // Advance ptr
-      indices[i]++;
-      if (indices[i] >= delayLines[i].size())
-        indices[i] = 0;
-    }
-
-    return input * (1.0f - mix) + outSum * 0.125f * mix; // Normalize sum output
-  }
-
-private:
-  std::vector<int> baseDelays;
-  int currentDelays[8] = {0};
-  std::vector<std::vector<float>> delayLines;
-  std::vector<int> indices = std::vector<int>(8, 0);
-
-  std::vector<float> feedbackBuffer;
-  std::vector<float> outputs;
-  std::vector<float> lpStates;
-
-  float feedbackGain = 0.5f;
-  float dampCoef = 0.0f;
-  float mix = 0.0f;
-};
-
-// --- Oversampler (4x Linear Phase FIR) ---
-class Oversampler {
-public:
-  Oversampler() { reset(); }
-
-  void initialize() {
-    generateCoeffs();
+    for (int i = 0; i < L; ++i)
+      mCoefs[(size_t)i] = (float)(h[(size_t)i] * 0.5 / sum);
+
+    mUp.assign((size_t)nextPow2(L + 1), 0.0f);
+    mUpMask = (int)mUp.size() - 1;
+    mDown.assign((size_t)nextPow2(numTaps + 2), 0.0f);
+    mDownMask = (int)mDown.size() - 1;
     reset();
   }
 
   void reset() {
-    std::fill(upBuffer.begin(), upBuffer.end(), 0.0f);
-    std::fill(downBuffer.begin(), downBuffer.end(), 0.0f);
-    upMbIndex = 0;
-    downMbIndex = 0;
+    std::fill(mUp.begin(), mUp.end(), 0.0f);
+    std::fill(mDown.begin(), mDown.end(), 0.0f);
+    mUpPos = mDownPos = 0;
   }
 
-  // Upsample: 1 input -> 4 outputs
-  // Writes 4 samples to 'output' array
-  void processUpsample(float input, float *output) {
-    // 1. Insert input into circular buffer (Zero Stuffing logic implicit in
-    // polyphase) Standard FIR: Upsampling means inserting 3 zeros between
-    // samples. The LowPass filter is applied to this sparse stream. Polyphase
-    // efficient method: output[0] = input * h[0] + hist[0]*h[4] + ... output[1]
-    // = input * h[1] + hist[0]*h[5] + ... But here we use a simple sliding
-    // window for robustness.
+  /// Group delay of one direction, in samples at the higher rate.
+  int groupDelay() const { return mM; }
 
-    // Push input
-    upBuffer[upMbIndex] = input;
-
-    // Convolve for 4 phases
-    // Phase p (0..3): corresponds to fractional delay
-    // We need to maintain state. The buffer stores *input* samples (at 1x
-    // rate). Each output sample is a dot product of the input buffer and a
-    // subset of coeffs.
-
-    // Coeff index mapping for 4x upsampling:
-    // h has length 64.
-    // y[0] = sum(x[n-k] * h[4k])
-    // y[1] = sum(x[n-k] * h[4k + 1])
-    // ...
-
-    int bufSize = (int)upBuffer.size();
-
-    for (int phase = 0; phase < 4; ++phase) {
-      double sum = 0.0;
-      // Dot product
-      int tapIndex = phase;
-      // We iterate taps with stride 4
-      // x[n] is at mbIndex. x[n-1] is at mbIndex-1...
-
-      for (int k = 0; k < 16; ++k) { // 64 taps / 4 = 16 taps per phase
-        int bufIdx = upMbIndex - k;
-        if (bufIdx < 0)
-          bufIdx += bufSize;
-
-        sum += upBuffer[bufIdx] * coeffs[tapIndex];
-        tapIndex += 4;
-      }
-      // Gain correction for upsampling (x4 energy loss in zero stuffing)
-      // Ideally filter has gain 4.0. We normalize coeffs to unity sum, so
-      // multiply by 4.
-      output[phase] = (float)(sum * 4.0);
-    }
-
-    // Advance buffer
-    upMbIndex++;
-    if (upMbIndex >= bufSize)
-      upMbIndex = 0;
+  inline void up(float x, float &y0, float &y1) {
+    mUp[(size_t)mUpPos] = x;
+    const int L = (int)mCoefs.size();
+    float acc = 0.0f;
+    for (int i = 0; i < L; ++i)
+      acc += mCoefs[(size_t)i] * mUp[(size_t)((mUpPos - i) & mUpMask)];
+    y0 = 2.0f * acc;
+    y1 = mUp[(size_t)((mUpPos - (mM - 1) / 2) & mUpMask)];
+    mUpPos = (mUpPos + 1) & mUpMask;
   }
 
-  // Downsample: 4 inputs -> 1 output
-  float processDownsample(const float *input) {
-    // Push 4 samples into downsample buffer
-    // Then apply LPF and take every 4th sample (Decimate)
-    // Optimization: We only need to compute 1 output sample for every 4 inputs.
-    // So we only compute the convolution when we align.
-
-    // Robust Implementation:
-    // Treat as sliding buffer. Push 4. Compute 1 dot product.
-
-    int bufSize = (int)downBuffer.size();
-
-    for (int i = 0; i < 4; ++i) {
-      downBuffer[downMbIndex] = input[i];
-      downMbIndex++;
-      if (downMbIndex >= bufSize)
-        downMbIndex = 0;
-    }
-
-    // Compute Convolution at current point
-    // Using all 64 taps on the high-rate buffer.
-    double sum = 0.0;
-    int readIdx = downMbIndex - 1; // Latest sample
-
-    for (int k = 0; k < 64; ++k) {
-      if (readIdx < 0)
-        readIdx += bufSize;
-      sum += downBuffer[readIdx] * coeffs[k];
-      readIdx--;
-    }
-
-    return (float)sum;
-  }
-
-  int getLatency() {
-    // Linear Phase Latency = Taps / 2.
-    // Upsampler: 64 taps (at 4x rate) -> latency is 32 samples at 4x rate = 8
-    // samples at 1x rate. Downsampler: 64 taps (at 4x rate) -> latency is 32
-    // samples at 4x rate = 8 samples at 1x rate. Total RTT latency = 16 samples
-    // at 1x rate.
-    return 16;
+  inline float down(float x0, float x1) {
+    mDown[(size_t)mDownPos] = x0;
+    const int L = (int)mCoefs.size();
+    float acc = 0.5f * mDown[(size_t)((mDownPos - mM) & mDownMask)];
+    for (int i = 0; i < L; ++i)
+      acc += mCoefs[(size_t)i] * mDown[(size_t)((mDownPos - 2 * i) & mDownMask)];
+    mDownPos = (mDownPos + 1) & mDownMask;
+    mDown[(size_t)mDownPos] = x1;
+    mDownPos = (mDownPos + 1) & mDownMask;
+    return acc;
   }
 
 private:
-  void generateCoeffs() {
-    // Windowed Sinc
-    // Cutoff = 0.25 (Nyquist/4).
-    // Length = 64. Center = 31.5.
-    // But for delay integer alignment, let's prefer odd length?
-    // 64 is fine for polyphase.
-
-    double fc = 0.25;
-    int N = 64;
-
-    for (int i = 0; i < N; ++i) {
-      double n = i - (N - 1.0) / 2.0;
-      // Sinc
-      double h = 0.0;
-      if (fabs(n) < 1e-9) {
-        h = 2.0 * kPi * fc;
-      } else {
-        h = sin(2.0 * kPi * fc * n) / (kPi * n);
-      }
-      // Normalized Sinc (sin(pi*x)/(pi*x)) uses fc in [0, 0.5]?
-      // Formula: 2*fc * sinc(2*fc*n)?
-      // Let's use standard: sin(2*pi*fc*n) / (pi*n) is correct for fc in [0,
-      // 0.5].
-
-      // Blackman Window
-      double w = 0.42 - 0.5 * cos(2.0 * kPi * i / (N - 1)) +
-                 0.08 * cos(4.0 * kPi * i / (N - 1));
-      coeffs[i] = h * w;
+  static double bessel0(double x) {
+    double sum = 1.0, term = 1.0;
+    for (int k = 1; k < 40; ++k) {
+      term *= (x / (2.0 * k)) * (x / (2.0 * k));
+      sum += term;
+      if (term < 1.0e-12 * sum)
+        break;
     }
-
-    // Normalize gain to 1.0 (at DC)
-    double sum = 0.0;
-    for (double c : coeffs)
-      sum += c;
-    for (double &c : coeffs)
-      c /= sum;
+    return sum;
   }
 
-  // Buffers and State
-  // Upsampler: Input buffer (at 1x rate) needs to store enough for 'taps/4'
-  // history. 64/4 = 16. Size 16 is enough. Let's make it 32 for safety.
-  std::vector<float> upBuffer = std::vector<float>(32, 0.0f);
-  int upMbIndex = 0;
-
-  // Downsampler: Input buffer (at 4x rate) needs to store 64 samples. Make it
-  // 128.
-  std::vector<float> downBuffer = std::vector<float>(128, 0.0f);
-  int downMbIndex = 0;
-
-  // Coeffs
-  std::vector<double> coeffs = std::vector<double>(64, 0.0);
+  std::vector<float> mCoefs, mUp, mDown;
+  int mM = 0, mUpMask = 0, mDownMask = 0, mUpPos = 0, mDownPos = 0;
 };
+
+/// 4x oversampling wrapper for the nonlinear stages. Two cascaded half-band
+/// stages: a steep one at 1x<->2x that is flat to 20 kHz at 44.1 kHz, and a
+/// short one at 2x<->4x where the transition band is wide.
+class Oversampler4x {
+public:
+  void prepare() {
+    mStage1.design(79, 64.0);
+    mStage2.design(19, 70.0);
+    reset();
+  }
+  void reset() {
+    mStage1.reset();
+    mStage2.reset();
+    mZ0 = mZ1 = 0.0f;
+  }
+  /// Round-trip latency in samples at the base rate. The two extra samples at
+  /// 4x make it a whole number.
+  static constexpr int kLatency = 39 + (9 * 2 + 2) / 4;
+
+  template <typename Shaper> inline float process(float x, Shaper &&shape) {
+    float a0, a1, b[4];
+    mStage1.up(x, a0, a1);
+    mStage2.up(a0, b[0], b[1]);
+    mStage2.up(a1, b[2], b[3]);
+    for (int i = 0; i < 4; ++i)
+      b[i] = shape(b[i]);
+    const float c0 = mStage2.down(mZ0, mZ1);
+    const float c1 = mStage2.down(b[0], b[1]);
+    mZ0 = b[2];
+    mZ1 = b[3];
+    return mStage1.down(c0, c1);
+  }
+
+private:
+  HalfbandStage mStage1, mStage2;
+  float mZ0 = 0.0f, mZ1 = 0.0f;
+};
+
+/// Output trim for a saturation curve, tabulated against drive. The trim is
+/// chosen so a -18 dBFS RMS signal (nominal vocal level) leaves the stage as
+/// loud as it went in: turning the drive up changes the tone and rounds the
+/// peaks, it does not act as a volume knob.
+class LoudnessTrim {
+public:
+  template <typename Curve> void build(float maxDriveDb, Curve &&curve) {
+    mStep = maxDriveDb / (float)(kPoints - 1);
+    const float ref = 0.178f; // peak of a -18 dBFS RMS sine
+    for (int i = 0; i < kPoints; ++i) {
+      const float drive = dbToLin(mStep * (float)i);
+      double sum = 0.0, sumSq = 0.0;
+      const int n = 256;
+      for (int k = 0; k < n; ++k) {
+        const double y = curve(drive * ref * (float)std::sin(2.0 * kPi * (k + 0.5) / n));
+        sum += y;
+        sumSq += y * y;
+      }
+      const double mean = sum / n;
+      const double rms = std::sqrt(std::max(1.0e-12, sumSq / n - mean * mean));
+      mTable[(size_t)i] = (float)((ref / std::sqrt(2.0)) / rms);
+    }
+  }
+  inline float at(float driveDb) const {
+    const float pos = clampTo(driveDb / mStep, 0.0f, (float)(kPoints - 1) - 0.001f);
+    const int i = (int)pos;
+    const float f = pos - (float)i;
+    return mTable[(size_t)i] + f * (mTable[(size_t)i + 1] - mTable[(size_t)i]);
+  }
+
+private:
+  static constexpr int kPoints = 33;
+  std::array<float, kPoints> mTable{};
+  float mStep = 1.0f;
+};
+
+// MARK: - Preamp
+
+/// Input trim, polarity and "colour": a 4x-oversampled tanh stage whose drive
+/// follows the Saturation amount. At 0 % the stage is exactly linear.
+class Preamp {
+public:
+  static constexpr int kLatency = Oversampler4x::kLatency;
+
+  void prepare(double sampleRate) {
+    mSampleRate = sampleRate;
+    for (int c = 0; c < kMaxChannels; ++c) {
+      mOS[c].prepare();
+      mDelay[c].prepare(kLatency);
+    }
+    mGain.prepare(15.0, sampleRate);
+    mPolarity.prepare(5.0, sampleRate);
+    mAmount.prepare(30.0, sampleRate);
+    mColour.prepare(10.0, sampleRate);
+    mPadRelease = timeCoef(700.0, sampleRate);
+    mPadAttack = timeCoef(1.0, sampleRate);
+    mTrim.build(kMaxDriveDb, [](float v) { return std::tanh(v); });
+    reset();
+  }
+
+  void reset() {
+    for (int c = 0; c < kMaxChannels; ++c) {
+      mOS[c].reset();
+      mDelay[c].reset();
+    }
+    mGain.snap();
+    mPolarity.snap();
+    mAmount.snap();
+    mColour.snap();
+    mPeak = 0.0f;
+    mPad = 1.0f;
+  }
+
+  void setParameters(float gainDb, float saturationPct, bool invert,
+                     bool smartPad) {
+    mGain.set(dbToLin(clampTo(gainDb, -60.0f, 30.0f)));
+    mPolarity.set(invert ? -1.0f : 1.0f);
+    const float s = clampTo(saturationPct * 0.01f, 0.0f, 1.0f);
+    mAmount.set(s);
+    mColour.set(s > 0.0f);
+    mSmartPad = smartPad;
+  }
+
+  void snapParameters() {
+    mGain.snap();
+    mPolarity.snap();
+    mAmount.snap();
+    mColour.snap();
+  }
+
+  /// Current smart-pad attenuation in dB (0 or negative).
+  float padDb() const { return linToDb(mPad); }
+
+  inline void process(float *x, int nch) {
+    const float g = mGain.next() * mPolarity.next();
+    const float amount = mAmount.next();
+    const float colour = mColour.next();
+
+    float peak = 0.0f;
+    for (int c = 0; c < nch; ++c) {
+      x[c] *= g;
+      peak = std::max(peak, std::fabs(x[c]));
+    }
+
+    if (mColour.idle()) {
+      mPad = 1.0f;
+      for (int c = 0; c < nch; ++c)
+        x[c] = mDelay[c].process(x[c], kLatency);
+      return;
+    }
+
+    // Smart pad: when the input runs hotter than -3 dBFS, ease it back so the
+    // Saturation knob sets the character instead of the recording level.
+    mPeak = peak > mPeak ? peak : peak + mPadRelease * (mPeak - peak);
+    float padTarget = 1.0f;
+    if (mSmartPad && mPeak > 0.7079f)
+      padTarget = 0.7079f / mPeak;
+    const float pc = padTarget < mPad ? mPadAttack : mPadRelease;
+    mPad = padTarget + pc * (mPad - padTarget);
+
+    // Drive rises to +18 dB; the trim keeps the loudness where it was.
+    const float driveDb = kMaxDriveDb * amount;
+    const float drive = dbToLin(driveDb);
+    const float trim = mTrim.at(driveDb);
+    const float q = 1.0f - amount;
+    const float wet = (1.0f - q * q * q * q) * colour;
+    const float pad = mPad;
+    for (int c = 0; c < nch; ++c) {
+      const float dry = mDelay[c].process(x[c], kLatency);
+      const float sat = mOS[c].process(x[c] * pad, [drive, trim](float v) {
+        return std::tanh(drive * v) * trim;
+      });
+      x[c] = dry + wet * (sat - dry);
+    }
+  }
+
+private:
+  static constexpr float kMaxDriveDb = 18.0f;
+  double mSampleRate = 44100.0;
+  Oversampler4x mOS[kMaxChannels];
+  FixedDelay mDelay[kMaxChannels];
+  LoudnessTrim mTrim;
+  Smoother mGain, mPolarity, mAmount;
+  Fade mColour;
+  bool mSmartPad = true;
+  float mPeak = 0.0f, mPad = 1.0f, mPadAttack = 0.0f, mPadRelease = 0.0f;
+};
+
+// MARK: - Noise gate
+
+/// Downward gate/expander with hysteresis and hold. The detector listens
+/// through a 70 Hz high-pass so rumble and stand noise cannot hold it open,
+/// and the release fades in dB so tails die away evenly.
+class NoiseGate {
+public:
+  void prepare(double sampleRate) {
+    mSampleRate = sampleRate;
+    for (auto &f : mSidechain)
+      f.set(SVF::HighPass, 70.0, 0.707, sampleRate);
+    mEnvRelease = timeCoef(12.0, sampleRate);
+    mEnable.prepare(10.0, sampleRate);
+    reset();
+  }
+
+  void reset() {
+    for (auto &f : mSidechain)
+      f.reset();
+    mEnv = 0.0f;
+    mOpen = false;
+    mHoldCounter = 0;
+    mLogGain = mLogRange;
+    mEnable.snap();
+  }
+
+  void setParameters(float thresholdDb, float rangeDb, float attackMs,
+                     float holdMs, float releaseMs, float hysteresisDb) {
+    mOpenThreshold = dbToLin(thresholdDb);
+    mCloseThreshold = dbToLin(thresholdDb - std::max(0.0f, hysteresisDb));
+    mLogRange = std::min(0.0f, rangeDb) * 0.11512925464970229f;
+    // The knob values are the time to get ~95 % of the way there.
+    mAttack = timeCoef(std::max(0.01f, attackMs) / 3.0, mSampleRate);
+    mRelease = timeCoef(std::max(1.0f, releaseMs) / 3.0, mSampleRate);
+    mHoldSamples = (int)(std::max(0.0f, holdMs) * 0.001 * mSampleRate);
+  }
+  void setEnabled(bool on) { mEnable.set(on); }
+  void snapParameters() { mEnable.snap(); }
+
+  bool isOpen() const { return mOpen; }
+  bool isActive() const { return !mEnable.idle(); }
+  /// Applied attenuation in dB (0 or negative).
+  float reductionDb() const {
+    return mEnable.idle() ? 0.0f : mLogGain * 8.685889638f * mEnable.value;
+  }
+
+  inline void process(float *x, int nch) {
+    const float fade = mEnable.next();
+    if (mEnable.idle()) {
+      mOpen = true;
+      mLogGain = 0.0f;
+      return;
+    }
+
+    float level = 0.0f;
+    for (int c = 0; c < nch; ++c)
+      level = std::max(level,
+                       (float)std::fabs(mSidechain[c].process((double)x[c])));
+    mEnv = level > mEnv ? level : level + mEnvRelease * (mEnv - level);
+
+    if (mOpen) {
+      if (mEnv < mCloseThreshold) {
+        if (++mHoldCounter > mHoldSamples)
+          mOpen = false;
+      } else {
+        mHoldCounter = 0;
+      }
+    } else if (mEnv > mOpenThreshold) {
+      mOpen = true;
+      mHoldCounter = 0;
+    }
+
+    if (mOpen) {
+      if (mLogGain < 0.0f) {
+        // Open linearly in gain: fast and click-free from any depth.
+        float g = std::exp(mLogGain);
+        g = 1.0f + mAttack * (g - 1.0f);
+        mLogGain = g > 0.9999f ? 0.0f : std::log(g);
+      }
+    } else if (mLogGain != mLogRange) {
+      mLogGain = mLogRange + mRelease * (mLogGain - mLogRange);
+      if (std::fabs(mLogGain - mLogRange) < 1.0e-4f)
+        mLogGain = mLogRange;
+    }
+
+    const float gain = 1.0f + fade * (std::exp(mLogGain) - 1.0f);
+    for (int c = 0; c < nch; ++c)
+      x[c] *= gain;
+  }
+
+private:
+  double mSampleRate = 44100.0;
+  SVF mSidechain[kMaxChannels];
+  Fade mEnable;
+  float mOpenThreshold = 0.01f, mCloseThreshold = 0.005f;
+  float mLogRange = -2.3f, mLogGain = 0.0f;
+  float mAttack = 0.0f, mRelease = 0.0f, mEnvRelease = 0.0f, mEnv = 0.0f;
+  int mHoldSamples = 0, mHoldCounter = 0;
+  bool mOpen = false;
+};
+
+// MARK: - Auto level
+
+/// Vocal rider. Measures the RMS level of the voice (not of the pauses) and
+/// slowly rides the gain towards the target, like a hand on a fader. The gain
+/// is frozen whenever the singer stops, so breaths and room noise are never
+/// pulled up.
+class AutoLevel {
+public:
+  void prepare(double sampleRate) {
+    mSampleRate = sampleRate;
+    for (auto &f : mWeight)
+      f.set(SVF::HighPass, 100.0, 0.707, sampleRate);
+    mFastCoef = timeCoef(25.0, sampleRate);
+    mSlowCoef = timeCoef(180.0, sampleRate);
+    mGainSmooth.prepare(8.0, sampleRate);
+    mEnable.prepare(20.0, sampleRate);
+    reset();
+  }
+
+  void reset() {
+    for (auto &f : mWeight)
+      f.reset();
+    mFastMs = mSlowMs = 0.0f;
+    mGainDb = 0.0f;
+    mGainSmooth.snap(1.0f);
+    mCounter = 0;
+    mPrimed = false;
+    mEnable.snap();
+  }
+
+  void setParameters(float targetDb, float rangeDb, float speedPct) {
+    mTargetDb = targetDb;
+    mRangeDb = clampTo(rangeDb, 0.0f, 40.0f);
+    // 0 % = a slow 2.5 s ride, 100 % = a quick 120 ms leveller.
+    const double tau =
+        2500.0 * std::pow(120.0 / 2500.0, clampTo(speedPct, 0.0f, 100.0f) * 0.01);
+    const double blockRate = mSampleRate / kBlock;
+    mDownCoef = timeCoef(tau, blockRate);
+    mUpCoef = timeCoef(tau * 2.0, blockRate);
+  }
+  void setEnabled(bool on) { mEnable.set(on); }
+  void snapParameters() { mEnable.snap(); }
+
+  /// Gain currently applied, in dB.
+  float gainDb() const { return mEnable.idle() ? 0.0f : mGainDb * mEnable.value; }
+
+  /// `gateOpen` and `floorDb` describe what counts as "the singer is singing".
+  inline void process(float *x, int nch, bool gateOpen, float floorDb) {
+    const float fade = mEnable.next();
+    if (mEnable.idle())
+      return;
+
+    float ms = 0.0f;
+    for (int c = 0; c < nch; ++c) {
+      const float w = (float)mWeight[c].process((double)x[c]);
+      ms += w * w;
+    }
+    ms /= (float)nch;
+    mFastMs = ms + mFastCoef * (mFastMs - ms);
+
+    if (++mCounter >= kBlock) {
+      mCounter = 0;
+      const float fastDb = 0.5f * linToDb(mFastMs + 1.0e-12f);
+      mActive = gateOpen && fastDb > floorDb;
+    }
+    if (mActive) {
+      if (!mPrimed) {
+        mSlowMs = mFastMs;
+        mPrimed = true;
+      }
+      mSlowMs = ms + mSlowCoef * (mSlowMs - ms);
+    }
+    if (mCounter == 0 && mActive) {
+      const float levelDb = 0.5f * linToDb(mSlowMs + 1.0e-12f);
+      const float wanted = clampTo(mTargetDb - levelDb, -mRangeDb, mRangeDb);
+      const float c = wanted > mGainDb ? mUpCoef : mDownCoef;
+      mGainDb = wanted + c * (mGainDb - wanted);
+      mGainSmooth.set(dbToLin(mGainDb));
+    }
+
+    const float gain = 1.0f + fade * (mGainSmooth.next() - 1.0f);
+    for (int c = 0; c < nch; ++c)
+      x[c] *= gain;
+  }
+
+private:
+  static constexpr int kBlock = 16;
+  double mSampleRate = 44100.0;
+  SVF mWeight[kMaxChannels];
+  Smoother mGainSmooth;
+  Fade mEnable;
+  float mTargetDb = -18.0f, mRangeDb = 12.0f;
+  float mFastCoef = 0.0f, mSlowCoef = 0.0f, mUpCoef = 0.0f, mDownCoef = 0.0f;
+  float mFastMs = 0.0f, mSlowMs = 0.0f, mGainDb = 0.0f;
+  int mCounter = 0;
+  bool mActive = false, mPrimed = false;
+};
+
+// MARK: - Pitch shifter
+
+/// Time-domain pitch shifter (two crossfading delay taps) with
+/// waveform-aligned splicing: every time a tap jumps, it is placed where the
+/// waveform lines up with the tap that is still playing. On a voice that
+/// removes most of the warble and comb-filtering a plain two-tap shifter has.
+class PitchShifter {
+public:
+  void prepare(double sampleRate) {
+    mSampleRate = sampleRate;
+    mMaxLag = (int)(sampleRate / 70.0); // lowest pitch we align to
+    mCompare = (int)(sampleRate * 0.012);
+    const int needed =
+        (int)(sampleRate * 0.085) + mMaxLag + mCompare + 64;
+    mSize = nextPow2(needed);
+    mMask = mSize - 1;
+    for (auto &b : mBuf)
+      b.assign((size_t)mSize, 0.0f);
+    mMono.assign((size_t)mSize, 0.0f);
+    mWindow.prepare(60.0, sampleRate);
+    mRatio.prepare(30.0, sampleRate);
+    mEnable.prepare(15.0, sampleRate);
+    reset();
+  }
+
+  void reset() {
+    for (auto &b : mBuf)
+      std::fill(b.begin(), b.end(), 0.0f);
+    std::fill(mMono.begin(), mMono.end(), 0.0f);
+    for (auto &f : mAntiAlias)
+      f.reset();
+    mWrite = 0;
+    mPhase = 0.0;
+    mOffset[0] = mOffset[1] = kMinOffset;
+    mWindow.snap();
+    mRatio.snap();
+    mEnable.snap();
+  }
+
+  /// `amountPct` 0..100 maps to -12..+12 semitones with 50 = no shift.
+  /// `speedPct` shortens the grains: slow is smooth, fast tracks quick
+  /// phrases better.
+  void setParameters(float amountPct, float speedPct) {
+    float semis = (clampTo(amountPct, 0.0f, 100.0f) - 50.0f) / 50.0f * 12.0f;
+    if (std::fabs(semis) < 0.05f)
+      semis = 0.0f;
+    mSemitones = semis;
+    mRatio.set(std::pow(2.0f, semis / 12.0f));
+    const float ms = 80.0f - 0.62f * clampTo(speedPct, 0.0f, 100.0f);
+    mWindow.set((float)(ms * 0.001 * mSampleRate));
+    updateEngaged();
+  }
+  void setEnabled(bool on) {
+    mEnabled = on;
+    updateEngaged();
+  }
+  void snapParameters() {
+    mWindow.snap();
+    mRatio.snap();
+    mEnable.snap();
+  }
+  float semitones() const { return mSemitones; }
+
+  inline void process(float *x, int nch) {
+    const float fade = mEnable.next();
+    if (mEnable.idle())
+      return;
+
+    const float ratio = mRatio.next();
+    const float window = mWindow.next();
+
+    // Band-limit before shifting up, so the faster read-out cannot alias.
+    const bool limit = ratio > 1.02f;
+    if (limit && ratio != mAntiAliasRatio) {
+      mAntiAliasRatio = ratio;
+      for (auto &f : mAntiAlias)
+        f.set(SVF::LowPass, 0.45 * mSampleRate / ratio, 0.707, mSampleRate);
+    }
+    float mono = 0.0f;
+    for (int c = 0; c < nch; ++c) {
+      float in = x[c];
+      const float lp = (float)mAntiAlias[c].process((double)in);
+      if (limit)
+        in = lp;
+      mBuf[c][(size_t)mWrite] = in;
+      mono += in;
+    }
+    mMono[(size_t)mWrite] = mono / (float)nch;
+
+    const double phase[2] = {mPhase, mPhase + 0.5 >= 1.0 ? mPhase - 0.5
+                                                        : mPhase + 0.5};
+    float wet[kMaxChannels] = {0.0f, 0.0f};
+    for (int t = 0; t < 2; ++t) {
+      const float s = std::sin((float)(kPi * phase[t]));
+      const float gain = s * s;
+      const double delay = phase[t] * window + mOffset[t];
+      for (int c = 0; c < nch; ++c)
+        wet[c] += gain * read(mBuf[c], delay);
+    }
+    for (int c = 0; c < nch; ++c)
+      x[c] += fade * (wet[c] - x[c]);
+
+    // Shifting up reads faster than we write, so the delay shrinks.
+    const double before = mPhase;
+    mPhase += (1.0 - (double)ratio) / (double)window;
+    if (mPhase >= 1.0) {
+      mPhase -= 1.0;
+      splice(0, 1, 0.0, window);
+    } else if (mPhase < 0.0) {
+      mPhase += 1.0;
+      splice(0, 1, 1.0, window);
+    } else if (before < 0.5 && mPhase >= 0.5) {
+      splice(1, 0, 0.0, window);
+    } else if (before >= 0.5 && mPhase < 0.5) {
+      splice(1, 0, 1.0, window);
+    }
+    mWrite = (mWrite + 1) & mMask;
+  }
+
+private:
+  static constexpr int kMinOffset = 4;
+
+  void updateEngaged() { mEnable.set(mEnabled && mSemitones != 0.0f); }
+
+  inline float read(const std::vector<float> &buf, double delay) const {
+    const double pos = (double)mWrite - delay;
+    const double fl = std::floor(pos);
+    const float f = (float)(pos - fl);
+    const int i = (int)fl;
+    const float y0 = buf[(size_t)((i - 1) & mMask)];
+    const float y1 = buf[(size_t)(i & mMask)];
+    const float y2 = buf[(size_t)((i + 1) & mMask)];
+    const float y3 = buf[(size_t)((i + 2) & mMask)];
+    const float c1 = 0.5f * (y2 - y0);
+    const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * f + c2) * f + c1) * f + y1;
+  }
+
+  /// Tap `t` has just faded to silence and restarts at `newPhase`. Pick the
+  /// offset (up to one pitch period) that best lines its waveform up with the
+  /// tap that is currently audible.
+  void splice(int t, int other, double newPhase, float window) {
+    const double otherPhase =
+        (t == 1) ? mPhase : (mPhase >= 0.5 ? mPhase - 0.5 : mPhase + 0.5);
+    const int ref = mWrite - (int)(otherPhase * window + mOffset[other]);
+    const int base = mWrite - (int)(newPhase * window);
+
+    auto difference = [&](int k, int stride) {
+      float acc = 0.0f;
+      for (int n = 0; n < mCompare; n += stride)
+        acc += std::fabs(mMono[(size_t)((ref - n) & mMask)] -
+                         mMono[(size_t)((base - k - n) & mMask)]);
+      return acc;
+    };
+
+    int best = kMinOffset;
+    float bestScore = 1.0e30f;
+    for (int k = kMinOffset; k <= kMinOffset + mMaxLag; k += 4) {
+      const float s = difference(k, 4);
+      if (s < bestScore) {
+        bestScore = s;
+        best = k;
+      }
+    }
+    bestScore = 1.0e30f;
+    int fine = best;
+    for (int k = std::max(kMinOffset, best - 3); k <= best + 3; ++k) {
+      const float s = difference(k, 2);
+      if (s < bestScore) {
+        bestScore = s;
+        fine = k;
+      }
+    }
+    mOffset[t] = (double)fine;
+  }
+
+  double mSampleRate = 44100.0;
+  std::vector<float> mBuf[kMaxChannels], mMono;
+  SVF mAntiAlias[kMaxChannels];
+  Smoother mWindow, mRatio;
+  Fade mEnable;
+  int mSize = 0, mMask = 0, mWrite = 0, mMaxLag = 0, mCompare = 0;
+  double mPhase = 0.0, mOffset[2] = {kMinOffset, kMinOffset};
+  float mSemitones = 0.0f, mAntiAliasRatio = 0.0f;
+  bool mEnabled = false;
+};
+
+// MARK: - De-esser
+
+/// Dynamic-shelf de-esser. Only the top of the spectrum is turned down, and
+/// only when it dominates the signal (an "s", not a bright vowel), so the
+/// voice keeps its top end. With no sibilance present the output is the input,
+/// bit for bit.
+class DeEsser {
+public:
+  void prepare(double sampleRate) {
+    mSampleRate = sampleRate;
+    mAttack = timeCoef(0.4, sampleRate);
+    mRelease = timeCoef(35.0, sampleRate);
+    mFullRelease = timeCoef(35.0, sampleRate);
+    mGrAttack = timeCoef(0.6, sampleRate);
+    mGrRelease = timeCoef(25.0, sampleRate);
+    mEnable.prepare(10.0, sampleRate);
+    mFreq.prepare(30.0, sampleRate);
+    reset();
+  }
+
+  void reset() {
+    for (auto &f : mBand)
+      f.reset();
+    for (auto &f : mShelf)
+      f.reset();
+    mEnvHigh = mEnvFull = 0.0f;
+    mReductionDb = 0.0f;
+    mFreq.snap();
+    mFreqApplied = -1.0f;
+    mEnable.snap();
+  }
+
+  void setParameters(float thresholdDb, float frequency, float ratio,
+                     float rangeDb) {
+    mThresholdDb = thresholdDb;
+    mFreq.set(clampTo(frequency, 1000.0f, 16000.0f));
+    mSlope = 1.0f - 1.0f / std::max(1.0f, ratio);
+    mRangeDb = std::max(0.0f, -rangeDb);
+  }
+  void setEnabled(bool on) { mEnable.set(on); }
+  void snapParameters() {
+    mFreq.snap();
+    mEnable.snap();
+  }
+
+  /// Applied reduction of the sibilant band in dB (0 or negative).
+  float reductionDb() const {
+    return mEnable.idle() ? 0.0f : -mReductionDb * mEnable.value;
+  }
+
+  inline void process(float *x, int nch) {
+    const float fade = mEnable.next();
+    if (mEnable.idle())
+      return;
+
+    const float freq = mFreq.next();
+    if (std::fabs(freq - mFreqApplied) > 0.5f) {
+      mFreqApplied = freq;
+      for (auto &f : mBand)
+        f.set(SVF::HighPass, freq, 0.707, mSampleRate);
+      // The cut is a shelf that starts a little below the detection band, so
+      // it is already most of the way down at the Frequency setting.
+      for (auto &f : mShelf)
+        f.set(SVF::LowPass, 0.7 * freq, 0.707, mSampleRate);
+    }
+
+    double band[kMaxChannels], high[kMaxChannels];
+    float peakHigh = 0.0f, peakFull = 0.0f;
+    for (int c = 0; c < nch; ++c) {
+      const float detect = (float)mBand[c].process((double)x[c]);
+      double low;
+      mShelf[c].processAll((double)x[c], low, band[c], high[c]);
+      peakHigh = std::max(peakHigh, std::fabs(detect));
+      peakFull = std::max(peakFull, std::fabs(x[c]));
+    }
+    mEnvHigh = peakHigh > mEnvHigh ? peakHigh + mAttack * (mEnvHigh - peakHigh)
+                                   : peakHigh + mRelease * (mEnvHigh - peakHigh);
+    mEnvFull = peakFull > mEnvFull ? peakFull + mAttack * (mEnvFull - peakFull)
+                                   : peakFull + mFullRelease * (mEnvFull - peakFull);
+
+    float wanted = 0.0f;
+    if (mEnvHigh > 1.0e-5f) {
+      const float over = linToDb(mEnvHigh) - mThresholdDb;
+      const float knee = 6.0f;
+      float gr = 0.0f;
+      if (over > 0.5f * knee)
+        gr = over * mSlope;
+      else if (over > -0.5f * knee)
+        gr = mSlope * (over + 0.5f * knee) * (over + 0.5f * knee) / (2.0f * knee);
+      // How much of the signal is "s"? 0 for a vowel, 1 for pure sibilance.
+      const float share = mEnvHigh / (mEnvFull + 1.0e-9f);
+      const float t = clampTo((share - 0.12f) / 0.30f, 0.0f, 1.0f);
+      wanted = std::min(gr * t * t * (3.0f - 2.0f * t), mRangeDb);
+    }
+    const float c = wanted > mReductionDb ? mGrAttack : mGrRelease;
+    mReductionDb = wanted + c * (mReductionDb - wanted);
+    if (mReductionDb < 1.0e-4f && wanted == 0.0f)
+      mReductionDb = 0.0f;
+
+    if (mReductionDb > 0.0f) {
+      // Second-order high shelf with gain g, written as a correction to the
+      // input: x = low + band + high  ->  y = low + sqrt(g) band + g high.
+      const float g = dbToLin(-mReductionDb * fade);
+      const float sg = std::sqrt(g);
+      for (int c2 = 0; c2 < nch; ++c2)
+        x[c2] += (float)((sg - 1.0f) * band[c2] + (g - 1.0f) * high[c2]);
+    }
+  }
+
+private:
+  double mSampleRate = 44100.0;
+  SVF mBand[kMaxChannels], mShelf[kMaxChannels];
+  Smoother mFreq;
+  Fade mEnable;
+  float mFreqApplied = -1.0f;
+  float mThresholdDb = -20.0f, mSlope = 0.8f, mRangeDb = 6.0f;
+  float mAttack = 0.0f, mRelease = 0.0f, mFullRelease = 0.0f;
+  float mGrAttack = 0.0f, mGrRelease = 0.0f;
+  float mEnvHigh = 0.0f, mEnvFull = 0.0f, mReductionDb = 0.0f;
+};
+
+// MARK: - Spectral balance (the "smart" supervisor's ears)
+
+/// Compares the energy in one band against the 500 Hz - 2 kHz "core" of the
+/// voice and turns the excess into a correction amount in dB. Two of these
+/// drive the automatic behaviour of the chain:
+///   * low mids (200-500 Hz) too strong after the EQ  -> dip the mud band
+///   * 2-5 kHz too strong after the saturator         -> back the drive off
+/// The bands have 24 dB/octave edges so a strong neighbour does not leak into
+/// the measurement.
+class SpectralBalance {
+public:
+  void prepare(double sampleRate, double bandLow, double bandHigh,
+               double thresholdDb, double slope, double maxDb, double attackMs,
+               double releaseMs) {
+    mBand.set(bandLow, bandHigh, sampleRate);
+    mCore.set(500.0, 2000.0, sampleRate);
+    mMeanCoef = timeCoef(60.0, sampleRate);
+    const double blockRate = sampleRate / kBlock;
+    mAttack = timeCoef(attackMs, blockRate);
+    mRelease = timeCoef(releaseMs, blockRate);
+    mThresholdDb = (float)thresholdDb;
+    mSlope = (float)slope;
+    mMaxDb = (float)maxDb;
+    reset();
+  }
+
+  void reset() {
+    mBand.reset();
+    mCore.reset();
+    mBandMs = mCoreMs = 0.0f;
+    mAmountDb = 0.0f;
+    mCounter = 0;
+  }
+
+  /// Correction amount in dB, 0...maxDb.
+  float amountDb() const { return mAmountDb; }
+
+  inline void analyse(float mono, bool enabled) {
+    const float b = (float)mBand.process((double)mono);
+    const float k = (float)mCore.process((double)mono);
+    mBandMs = b * b + mMeanCoef * (mBandMs - b * b);
+    mCoreMs = k * k + mMeanCoef * (mCoreMs - k * k);
+    if (++mCounter < kBlock)
+      return;
+    mCounter = 0;
+    float wanted = 0.0f;
+    // Only judge the balance while there is a voice to judge (> -50 dBFS).
+    if (enabled && mBandMs + mCoreMs > 1.0e-5f) {
+      const float ratioDb = 0.5f * (linToDb(mBandMs + 1.0e-12f) -
+                                    linToDb(mCoreMs + 1.0e-12f));
+      wanted = clampTo((ratioDb - mThresholdDb) * mSlope, 0.0f, mMaxDb);
+    }
+    const float c = wanted > mAmountDb ? mAttack : mRelease;
+    mAmountDb = wanted + c * (mAmountDb - wanted);
+    if (mAmountDb < 1.0e-3f)
+      mAmountDb = 0.0f;
+  }
+
+private:
+  /// Fourth-order high-pass into fourth-order low-pass.
+  struct BandFilter {
+    SVF hp[2], lp[2];
+    void set(double low, double high, double sampleRate) {
+      for (auto &f : hp)
+        f.set(SVF::HighPass, low, 0.7071, sampleRate);
+      for (auto &f : lp)
+        f.set(SVF::LowPass, high, 0.7071, sampleRate);
+    }
+    void reset() {
+      for (auto &f : hp)
+        f.reset();
+      for (auto &f : lp)
+        f.reset();
+    }
+    inline double process(double x) {
+      return lp[1].process(lp[0].process(hp[1].process(hp[0].process(x))));
+    }
+  };
+
+  static constexpr int kBlock = 16;
+  BandFilter mBand, mCore;
+  float mMeanCoef = 0.0f, mAttack = 0.0f, mRelease = 0.0f;
+  float mThresholdDb = 0.0f, mSlope = 0.5f, mMaxDb = 6.0f;
+  float mBandMs = 0.0f, mCoreMs = 0.0f, mAmountDb = 0.0f;
+  int mCounter = 0;
+};
+
+// MARK: - Equaliser
+
+struct EQSettings {
+  float lowCutFreq = 80.0f;
+  float lowFreq = 120.0f, lowGain = 0.0f, lowQ = 0.707f;
+  float midFreq = 1000.0f, midGain = 0.0f, midQ = 0.707f;
+  float highFreq = 8000.0f, highGain = 0.0f, highQ = 0.707f;
+  float highCutFreq = 20000.0f, highCutResonanceDb = 0.0f;
+
+  static constexpr float kHighCutOpen = 19900.0f;
+  bool highCutActive() const { return highCutFreq < kHighCutOpen; }
+  double highCutQ() const {
+    return 0.7071 * std::pow(10.0, clampTo(highCutResonanceDb, -20.0f, 20.0f) / 20.0);
+  }
+
+  /// Magnitude of the whole EQ (without the automatic mud cut) in dB.
+  double magnitudeDb(double freq, double sampleRate) const {
+    double m = SVF::magnitude(SVF::HighPass, lowCutFreq, 0.7071, freq, sampleRate);
+    m *= eqdesign::design(eqdesign::LowShelf, lowFreq, lowQ, lowGain, sampleRate)
+             .magnitude(freq, sampleRate);
+    m *= eqdesign::design(eqdesign::Bell, midFreq, midQ, midGain, sampleRate)
+             .magnitude(freq, sampleRate);
+    m *= eqdesign::design(eqdesign::HighShelf, highFreq, highQ, highGain, sampleRate)
+             .magnitude(freq, sampleRate);
+    if (highCutActive())
+      m *= SVF::magnitude(SVF::LowPass, highCutFreq, highCutQ(), freq, sampleRate);
+    return 20.0 * std::log10(std::max(m, 1.0e-9));
+  }
+};
+
+/// Low cut, low shelf, mid bell, high shelf and high cut, plus one automatic
+/// band: a bell at 320 Hz that is dipped while the low mids pile up (see
+/// SpectralBalance) and released again when the voice moves up.
+class Equalizer {
+public:
+  static constexpr int kControlInterval = 16;
+
+  void prepare(double sampleRate) {
+    mSampleRate = sampleRate;
+    mSmooth = timeCoef(25.0, sampleRate / kControlInterval);
+    mEnable.prepare(10.0, sampleRate);
+    // Low mids against the core of the voice: starts dipping when the
+    // 200-500 Hz band is more than 4 dB hotter, 0.6 dB per dB, 5 dB at most.
+    mBalance.prepare(sampleRate, 200.0, 500.0, 4.0, 0.6, 5.0, 150.0, 600.0);
+    reset();
+  }
+
+  void reset() {
+    for (int c = 0; c < kMaxChannels; ++c) {
+      mLowCut[c].reset();
+      mLow[c].reset();
+      mMid[c].reset();
+      mHigh[c].reset();
+      mHighCut[c].reset();
+      mMud[c].reset();
+    }
+    mBalance.reset();
+    mCurrent = mTarget;
+    mMudDb = 0.0f;
+    mCounter = 0;
+    mEnable.snap();
+    redesign();
+  }
+
+  void setSettings(const EQSettings &s) { mTarget = s; }
+  void setEnabled(bool on) { mEnable.set(on); }
+  void setSmart(bool on) { mSmart = on; }
+  void snapParameters() {
+    mEnable.snap();
+    mCurrent = mTarget;
+    redesign();
+  }
+  /// Depth of the automatic mud cut in dB (0 or negative).
+  float mudCutDb() const { return mEnable.idle() ? 0.0f : -mMudDb; }
+
+  inline void process(float *x, int nch) {
+    const float fade = mEnable.next();
+    if (mEnable.idle())
+      return;
+    if (--mCounter <= 0) {
+      mCounter = kControlInterval;
+      glide();
+    }
+    double s[kMaxChannels];
+    float mono = 0.0f;
+    for (int c = 0; c < nch; ++c) {
+      double v = mLowCut[c].process((double)x[c]);
+      v = mLow[c].process(v);
+      v = mMid[c].process(v);
+      v = mHigh[c].process(v);
+      const double lp = mHighCut[c].process(v);
+      if (mCurrent.highCutActive())
+        v = lp;
+      s[c] = v;
+      mono += (float)v;
+    }
+    // The supervisor listens after the user's EQ, before the automatic band.
+    mBalance.analyse(mono / (float)nch, mSmart);
+    for (int c = 0; c < nch; ++c) {
+      const float wet = (float)mMud[c].process(s[c]);
+      x[c] += fade * (wet - x[c]);
+    }
+  }
+
+private:
+  static inline bool glideValue(float &v, float target, float coef, bool logScale) {
+    if (v == target)
+      return false;
+    if (logScale) {
+      const float lv = std::log(v), lt = std::log(target);
+      float n = lt + coef * (lv - lt);
+      if (std::fabs(n - lt) < 1.0e-4f) {
+        v = target;
+      } else {
+        v = std::exp(n);
+      }
+    } else {
+      v = target + coef * (v - target);
+      if (std::fabs(v - target) < 1.0e-3f)
+        v = target;
+    }
+    return true;
+  }
+
+  void glide() {
+    bool changed = false;
+    changed |= glideValue(mCurrent.lowCutFreq, mTarget.lowCutFreq, mSmooth, true);
+    changed |= glideValue(mCurrent.lowFreq, mTarget.lowFreq, mSmooth, true);
+    changed |= glideValue(mCurrent.lowGain, mTarget.lowGain, mSmooth, false);
+    changed |= glideValue(mCurrent.lowQ, mTarget.lowQ, mSmooth, true);
+    changed |= glideValue(mCurrent.midFreq, mTarget.midFreq, mSmooth, true);
+    changed |= glideValue(mCurrent.midGain, mTarget.midGain, mSmooth, false);
+    changed |= glideValue(mCurrent.midQ, mTarget.midQ, mSmooth, true);
+    changed |= glideValue(mCurrent.highFreq, mTarget.highFreq, mSmooth, true);
+    changed |= glideValue(mCurrent.highGain, mTarget.highGain, mSmooth, false);
+    changed |= glideValue(mCurrent.highQ, mTarget.highQ, mSmooth, true);
+    changed |= glideValue(mCurrent.highCutFreq, mTarget.highCutFreq, mSmooth, true);
+    changed |= glideValue(mCurrent.highCutResonanceDb,
+                          mTarget.highCutResonanceDb, mSmooth, false);
+    const float mud = mBalance.amountDb();
+    const bool mudChanged = std::fabs(mud - mMudDb) > 0.02f || (mud == 0.0f && mMudDb != 0.0f);
+    if (mudChanged)
+      mMudDb = mud;
+    if (changed || mudChanged)
+      redesign();
+  }
+
+  void redesign() {
+    const double fs = mSampleRate;
+    const BiquadCoefs low = eqdesign::design(eqdesign::LowShelf, mCurrent.lowFreq,
+                                             mCurrent.lowQ, mCurrent.lowGain, fs);
+    const BiquadCoefs mid = eqdesign::design(eqdesign::Bell, mCurrent.midFreq,
+                                             mCurrent.midQ, mCurrent.midGain, fs);
+    const BiquadCoefs high = eqdesign::design(
+        eqdesign::HighShelf, mCurrent.highFreq, mCurrent.highQ, mCurrent.highGain, fs);
+    const BiquadCoefs mud = eqdesign::design(eqdesign::Bell, 320.0, 1.1, -mMudDb, fs);
+    for (int c = 0; c < kMaxChannels; ++c) {
+      mLowCut[c].set(SVF::HighPass, mCurrent.lowCutFreq, 0.7071, fs);
+      mLow[c].coefs = low;
+      mMid[c].coefs = mid;
+      mHigh[c].coefs = high;
+      mHighCut[c].set(SVF::LowPass, std::min(mCurrent.highCutFreq, 20000.0f),
+                      mCurrent.highCutQ(), fs);
+      mMud[c].coefs = mud;
+    }
+  }
+
+  double mSampleRate = 44100.0;
+  EQSettings mTarget, mCurrent;
+  SVF mLowCut[kMaxChannels], mHighCut[kMaxChannels];
+  Biquad mLow[kMaxChannels], mMid[kMaxChannels], mHigh[kMaxChannels],
+      mMud[kMaxChannels];
+  SpectralBalance mBalance;
+  Fade mEnable;
+  float mSmooth = 0.0f, mMudDb = 0.0f;
+  int mCounter = 0;
+  bool mSmart = true;
+};
+
+// MARK: - FET compressor
+
+/// FET-style compressor: a fixed threshold that you drive into with the Input
+/// knob, a knee that hardens as the ratio goes up, and a two-stage release
+/// (the first half of the gain reduction recovers at the Release time, the
+/// rest lets go more slowly) so it can work hard without pumping.
+class FETCompressor {
+public:
+  static constexpr float kThresholdDb = -20.0f;
+
+  void prepare(double sampleRate) {
+    mSampleRate = sampleRate;
+    // Sidechain high-pass: keeps plosives and proximity boom from pumping.
+    mScCoef = (float)(1.0 - std::exp(-2.0 * kPi * 60.0 / sampleRate));
+    mSlowAttack = timeCoef(350.0, sampleRate);
+    mInput.prepare(20.0, sampleRate);
+    mMakeup.prepare(20.0, sampleRate);
+    mEnable.prepare(10.0, sampleRate);
+    reset();
+  }
+
+  void reset() {
+    mScState[0] = mScState[1] = 0.0f;
+    mEnv = mSlow = 0.0f;
+    mInput.snap();
+    mMakeup.snap();
+    mEnable.snap();
+  }
+
+  void setParameters(float inputDb, float ratio, float attackMs,
+                     float releaseMs, float makeupDb, bool autoMakeup) {
+    mRatio = clampTo(ratio, 1.0f, 20.0f);
+    mSlope = 1.0f - 1.0f / mRatio;
+    mKnee = 2.0f + 16.0f / mRatio;
+    mAttack = timeCoef(std::max(0.02f, attackMs), mSampleRate);
+    mRelease = timeCoef(std::max(5.0f, releaseMs), mSampleRate);
+    mSlowRelease = timeCoef(std::max(5.0f, releaseMs) * 4.0, mSampleRate);
+    mInput.set(dbToLin(inputDb));
+    float makeup = makeupDb;
+    if (autoMakeup) {
+      // Undo the drive and give back the reduction a -10 dBFS phrase gets, so
+      // Input becomes "how much compression" at a steady loudness.
+      makeup = -inputDb + staticReduction(-10.0f + inputDb);
+    }
+    mMakeup.set(dbToLin(makeup));
+  }
+  void setEnabled(bool on) { mEnable.set(on); }
+  void snapParameters() {
+    mInput.snap();
+    mMakeup.snap();
+    mEnable.snap();
+  }
+
+  /// Gain reduction in dB (0 or negative).
+  float reductionDb() const {
+    return mEnable.idle() ? 0.0f : -std::max(mEnv, 0.5f * mSlow) * mEnable.value;
+  }
+
+  /// Positive reduction in dB for a (driven) level in dBFS.
+  float staticReduction(float levelDb) const {
+    const float over = levelDb - kThresholdDb;
+    if (over <= -0.5f * mKnee)
+      return 0.0f;
+    if (over < 0.5f * mKnee)
+      return mSlope * (over + 0.5f * mKnee) * (over + 0.5f * mKnee) / (2.0f * mKnee);
+    return mSlope * over;
+  }
+
+  inline void process(float *x, int nch) {
+    const float fade = mEnable.next();
+    if (mEnable.idle())
+      return;
+
+    const float in = mInput.next();
+    float level = 0.0f;
+    for (int c = 0; c < nch; ++c) {
+      const float driven = x[c] * in;
+      mScState[c] += mScCoef * (driven - mScState[c]);
+      level = std::max(level, std::fabs(driven - mScState[c]));
+    }
+
+    const float wanted = level > 1.0e-5f ? staticReduction(linToDb(level)) : 0.0f;
+    mEnv = wanted > mEnv ? wanted + mAttack * (mEnv - wanted)
+                         : wanted + mRelease * (mEnv - wanted);
+    mSlow = mEnv > mSlow ? mEnv + mSlowAttack * (mSlow - mEnv)
+                         : mEnv + mSlowRelease * (mSlow - mEnv);
+    const float reduction = std::max(mEnv, 0.5f * mSlow);
+
+    const float gain = in * mMakeup.next() *
+                       (reduction > 1.0e-4f ? dbToLin(-reduction) : 1.0f);
+    const float g = 1.0f + fade * (gain - 1.0f);
+    for (int c = 0; c < nch; ++c)
+      x[c] *= g;
+  }
+
+private:
+  double mSampleRate = 44100.0;
+  Smoother mInput, mMakeup;
+  Fade mEnable;
+  float mRatio = 4.0f, mSlope = 0.75f, mKnee = 6.0f;
+  float mAttack = 0.0f, mRelease = 0.0f, mSlowAttack = 0.0f, mSlowRelease = 0.0f;
+  float mScCoef = 0.0f, mScState[kMaxChannels] = {0.0f, 0.0f};
+  float mEnv = 0.0f, mSlow = 0.0f;
+};
+
+// MARK: - Saturator
+
+/// 4x-oversampled saturation in two flavours.
+///   Tape: a soft symmetric curve (odd harmonics) with the highs pushed into
+///         the curve harder, so they compress first, the way tape does.
+///   Tube: an asymmetric curve (even harmonics) with the highs kept out of
+///         the curve, so the top end stays clear while the body thickens.
+/// The emphasis filters before and after the curve are exact inverses, so at
+/// low level the module is flat.
+class Saturator {
+public:
+  static constexpr int kLatency = Oversampler4x::kLatency;
+  enum Type { Tape = 0, Tube = 1 };
+
+  void prepare(double sampleRate) {
+    mSampleRate = sampleRate;
+    for (int c = 0; c < kMaxChannels; ++c) {
+      mOS[c].prepare();
+      mDelay[c].prepare(kLatency);
+    }
+    mDrive.prepare(30.0, sampleRate);
+    mDamping.prepare(4.0, sampleRate);
+    mEnable.prepare(10.0, sampleRate);
+    mDcCoef = (float)(1.0 - std::exp(-2.0 * kPi * 8.0 / sampleRate));
+    // 2-5 kHz against the core of the voice: starts easing the drive when the
+    // band comes within 4 dB of the core, up to 6 dB less drive on an "s".
+    mBalance.prepare(sampleRate, 2000.0, 5000.0, -4.0, 0.75, 6.0, 4.0, 90.0);
+    mTrim[Tape].build(kMaxDriveDb, [](float v) { return tapeCurve(v); });
+    mTrim[Tube].build(kMaxDriveDb, [](float v) { return tubeCurve(v); });
+    applyType(mType);
+    reset();
+  }
+
+  void reset() {
+    for (int c = 0; c < kMaxChannels; ++c) {
+      mOS[c].reset();
+      mDelay[c].reset();
+      mPre[c] = mPost[c] = Shelf1();
+      mDc[c] = 0.0f;
+    }
+    applyType(mType);
+    mBalance.reset();
+    mDrive.snap();
+    mDamping.snap(0.0f);
+    mEnable.snap();
+  }
+
+  void setParameters(float drivePct, int type) {
+    mDrive.set(kMaxDriveDb * clampTo(drivePct * 0.01f, 0.0f, 1.0f));
+    mWantedType = type >= 1 ? Tube : Tape;
+    updateEngaged();
+  }
+  void setEnabled(bool on) {
+    mEnabled = on;
+    updateEngaged();
+  }
+  void setSmart(bool on) { mSmart = on; }
+  void snapParameters() {
+    mDrive.snap();
+    if (mWantedType != mType)
+      applyType(mWantedType);
+    updateEngaged();
+    mEnable.snap();
+  }
+
+  /// How far the supervisor is currently holding the drive back, in dB.
+  float dampingDb() const { return mEnable.idle() ? 0.0f : -mBalance.amountDb(); }
+
+  inline void process(float *x, int nch) {
+    if (mEnable.idle()) {
+      // Silent while faded out: this is the moment to swap the curve.
+      if (mWantedType != mType) {
+        applyType(mWantedType);
+        updateEngaged();
+      }
+      for (int c = 0; c < nch; ++c)
+        x[c] = mDelay[c].process(x[c], kLatency);
+      mWarmup = kWarmupSamples;
+      return;
+    }
+    // Coming back on: the oversampling filters have not seen audio while the
+    // module was off. Run them unheard until they are primed, then fade in.
+    float fade = 0.0f;
+    if (mWarmup > 0)
+      --mWarmup;
+    else
+      fade = mEnable.next();
+
+    mDamping.set(mSmart ? mBalance.amountDb() : 0.0f);
+    const float driveDb = std::max(0.0f, mDrive.next() - mDamping.next());
+    const float drive = dbToLin(driveDb);
+    const Type type = mType;
+    const float trim = mTrim[type].at(driveDb);
+
+    float mono = 0.0f;
+    for (int c = 0; c < nch; ++c) {
+      const float dry = mDelay[c].process(x[c], kLatency);
+      Shelf1 &pre = mPre[c];
+      Shelf1 &post = mPost[c];
+      float wet = mOS[c].process(x[c], [&](float v) {
+        const float u = drive * pre.process(v);
+        const float y = type == Tape ? tapeCurve(u) : tubeCurve(u);
+        return post.process(y * trim);
+      });
+      // The asymmetric curve produces a level-dependent DC offset.
+      mDc[c] += mDcCoef * (wet - mDc[c]);
+      wet -= mDc[c];
+      mono += wet;
+      x[c] = dry + fade * (wet - dry);
+    }
+    mBalance.analyse(mono / (float)nch, mSmart);
+  }
+
+private:
+  /// First-order shelf at the oversampled rate; `inverse()` undoes it exactly.
+  struct Shelf1 {
+    float b0 = 1.0f, b1 = 0.0f, a1 = 0.0f, z = 0.0f;
+    void design(double freq, double gainDb, double sampleRate) {
+      const double g = std::pow(10.0, gainDb / 20.0), sg = std::sqrt(g);
+      const double k = std::tan(kPi * freq / sampleRate);
+      const double a0 = 1.0 / sg + k;
+      b0 = (float)((sg + k) / a0);
+      b1 = (float)((k - sg) / a0);
+      a1 = (float)((k - 1.0 / sg) / a0);
+    }
+    Shelf1 inverse() const {
+      Shelf1 s;
+      s.b0 = 1.0f / b0;
+      s.b1 = a1 / b0;
+      s.a1 = b1 / b0;
+      return s;
+    }
+    inline float process(float x) {
+      const float y = b0 * x + z;
+      z = b1 * x - a1 * y;
+      return y;
+    }
+  };
+
+  static constexpr float kMaxDriveDb = 24.0f;
+  static constexpr int kWarmupSamples = 4 * Oversampler4x::kLatency;
+  int mWarmup = 0;
+  static constexpr float kBias = 0.35f;
+  static constexpr float kBiasTanh = 0.336375544f;        // tanh(0.35)
+  static constexpr float kBiasNorm = 1.0f / 0.886851493f; // 1 / (1 - tanh^2)
+
+  /// Soft, symmetric: odd harmonics with a slow approach to the ceiling.
+  static inline float tapeCurve(float u) { return u / std::sqrt(1.0f + u * u); }
+  /// Biased tanh: the two half-waves clip differently -> even harmonics.
+  static inline float tubeCurve(float u) {
+    return (std::tanh(u + kBias) - kBiasTanh) * kBiasNorm;
+  }
+
+  void updateEngaged() {
+    // Fade out, swap the curve while silent, fade back in.
+    mEnable.set(mEnabled && mWantedType == mType);
+  }
+
+  void applyType(Type type) {
+    mType = type;
+    Shelf1 pre;
+    pre.design(3500.0, type == Tape ? 4.0 : -6.0, mSampleRate * 4.0);
+    const Shelf1 post = pre.inverse();
+    for (int c = 0; c < kMaxChannels; ++c) {
+      mPre[c] = pre;
+      mPost[c] = post;
+    }
+  }
+
+  double mSampleRate = 44100.0;
+  Oversampler4x mOS[kMaxChannels];
+  FixedDelay mDelay[kMaxChannels];
+  Shelf1 mPre[kMaxChannels], mPost[kMaxChannels];
+  SpectralBalance mBalance;
+  LoudnessTrim mTrim[2];
+  Smoother mDrive, mDamping;
+  Fade mEnable;
+  Type mType = Tape, mWantedType = Tape;
+  bool mEnabled = false, mSmart = true;
+  float mDcCoef = 0.0f, mDc[kMaxChannels] = {0.0f, 0.0f};
+};
+
+// MARK: - Delay
+
+/// Echo with a filtered feedback path: every repeat loses a little low end
+/// and a little top, so the echoes sit behind the voice instead of stacking
+/// up on it. Changing the time glides like a tape machine rather than
+/// clicking.
+class EchoDelay {
+public:
+  static constexpr double kMaxSeconds = 2.0;
+
+  void prepare(double sampleRate) {
+    mSampleRate = sampleRate;
+    mSize = nextPow2((int)(sampleRate * (kMaxSeconds + 0.05)) + 8);
+    mMask = mSize - 1;
+    for (auto &b : mBuf)
+      b.assign((size_t)mSize, 0.0f);
+    mTime.prepare(120.0, sampleRate);
+    mFeedback.prepare(30.0, sampleRate);
+    mMix.prepare(30.0, sampleRate);
+    mEnable.prepare(15.0, sampleRate);
+    mHpCoef = (float)(1.0 - std::exp(-2.0 * kPi * 120.0 / sampleRate));
+    mLpCoef = (float)(1.0 - std::exp(-2.0 * kPi * 6500.0 / sampleRate));
+    reset();
+  }
+
+  void reset() {
+    clear();
+    mTime.snap();
+    mFeedback.snap();
+    mMix.snap();
+    mEnable.snap();
+  }
+
+  void setParameters(float seconds, float feedbackPct, float mixPct) {
+    const float s = clampTo(seconds, 0.001f, (float)kMaxSeconds);
+    mTime.set((float)(s * mSampleRate));
+    mFeedback.set(clampTo(feedbackPct * 0.01f, 0.0f, 0.95f));
+    mMix.set(clampTo(mixPct * 0.01f, 0.0f, 1.0f));
+  }
+  void setEnabled(bool on) { mEnable.set(on); }
+  void snapParameters() {
+    mTime.snap();
+    mFeedback.snap();
+    mMix.snap();
+    mEnable.snap();
+  }
+
+  inline void process(float *x, int nch) {
+    const float fade = mEnable.next();
+    if (mEnable.idle()) {
+      if (!mCleared)
+        clear();
+      return;
+    }
+    mCleared = false;
+
+    const float delay = mTime.next();
+    const float feedback = mFeedback.next();
+    float dryGain, wetGain;
+    mixGains(mMix.next(), dryGain, wetGain);
+
+    const double pos = (double)mWrite - (double)delay;
+    const double fl = std::floor(pos);
+    const float f = (float)(pos - fl);
+    const int i = (int)fl;
+    // Third-order Lagrange coefficients for the fractional read position.
+    const float c0 = -f * (f - 1.0f) * (f - 2.0f) / 6.0f;
+    const float c1 = (f + 1.0f) * (f - 1.0f) * (f - 2.0f) / 2.0f;
+    const float c2 = -(f + 1.0f) * f * (f - 2.0f) / 2.0f;
+    const float c3 = (f + 1.0f) * f * (f - 1.0f) / 6.0f;
+
+    for (int c = 0; c < nch; ++c) {
+      const std::vector<float> &b = mBuf[c];
+      const float echo = c0 * b[(size_t)((i - 1) & mMask)] +
+                         c1 * b[(size_t)(i & mMask)] +
+                         c2 * b[(size_t)((i + 1) & mMask)] +
+                         c3 * b[(size_t)((i + 2) & mMask)];
+      // Tone of the repeats.
+      mHp[c] += mHpCoef * (echo - mHp[c]);
+      mLp[c] += mLpCoef * ((echo - mHp[c]) - mLp[c]);
+      // The line is fed through the enable fade so the first echo after
+      // switching on starts as smoothly as the switch itself.
+      float back = fade * x[c] + feedback * mLp[c];
+      // Transparent below full scale, rounds off above it.
+      const float mag = std::fabs(back);
+      if (mag > 1.0f)
+        back = std::copysign(1.0f + std::tanh(mag - 1.0f), back);
+      mBuf[c][(size_t)mWrite] = back;
+      const float wet = dryGain * x[c] + wetGain * echo;
+      x[c] += fade * (wet - x[c]);
+    }
+    mWrite = (mWrite + 1) & mMask;
+  }
+
+private:
+  void clear() {
+    for (auto &b : mBuf)
+      std::fill(b.begin(), b.end(), 0.0f);
+    mHp[0] = mHp[1] = mLp[0] = mLp[1] = 0.0f;
+    mCleared = true;
+  }
+
+  double mSampleRate = 44100.0;
+  std::vector<float> mBuf[kMaxChannels];
+  Smoother mTime, mFeedback, mMix;
+  Fade mEnable;
+  int mSize = 0, mMask = 0, mWrite = 0;
+  float mHpCoef = 0.0f, mLpCoef = 0.0f;
+  float mHp[kMaxChannels] = {0.0f, 0.0f}, mLp[kMaxChannels] = {0.0f, 0.0f};
+  bool mCleared = true;
+};
+
+// MARK: - Reverb
+
+/// Stereo feedback-delay-network reverb: eight delay lines mixed through a
+/// Hadamard matrix. The decay time is set exactly (per-line gains computed
+/// from the wanted RT60), highs decay faster than lows (Damp), four of the
+/// lines are gently modulated to break up metallic ringing, and the input is
+/// pre-delayed, high-passed and diffused so the tail starts dense and stays
+/// out of the way of the dry voice.
+class FDNReverb {
+public:
+  static constexpr int kLines = 8;
+
+  void prepare(double sampleRate) {
+    mSampleRate = sampleRate;
+    const double scale = sampleRate / 44100.0;
+    static const int base[kLines] = {1117, 1361, 1613, 1933,
+                                     2273, 2663, 3167, 3943};
+    for (int i = 0; i < kLines; ++i) {
+      mBase[i] = base[i] * scale;
+      const int size = nextPow2((int)(mBase[i] * 1.5) + 64);
+      mLine[i].assign((size_t)size, 0.0f);
+      mLineMask[i] = size - 1;
+      mLfoInc[i] = (float)(2.0 * kPi * (0.31 + 0.17 * i) / sampleRate);
+    }
+    static const double apMs[kDiffusers] = {4.77, 3.59, 12.73, 9.31};
+    for (int i = 0; i < kDiffusers; ++i) {
+      mApLen[i] = (int)(apMs[i] * 0.001 * sampleRate);
+      const int size = nextPow2(mApLen[i] + 2);
+      mAp[i].assign((size_t)size, 0.0f);
+      mApMask[i] = size - 1;
+    }
+    const int preSize = nextPow2((int)(0.035 * sampleRate) + 2);
+    mPre.assign((size_t)preSize, 0.0f);
+    mPreMask = preSize - 1;
+    mInputHpCoef = (float)(1.0 - std::exp(-2.0 * kPi * 150.0 / sampleRate));
+    mModDepth = (float)(0.00012 * sampleRate);
+    mSizeSmooth.prepare(250.0, sampleRate);
+    mMix.prepare(30.0, sampleRate);
+    mEnable.prepare(15.0, sampleRate);
+    reset();
+  }
+
+  void reset() {
+    clear();
+    mSizeSmooth.snap();
+    mMix.snap();
+    mEnable.snap();
+    updateDecay();
+  }
+
+  /// Size sets both the room dimensions and the decay time (0.3 s ... 6 s).
+  void setParameters(float sizePct, float dampPct, float mixPct) {
+    const float s = clampTo(sizePct * 0.01f, 0.0f, 1.0f);
+    mSizeSmooth.set(0.5f + s);
+    mRt60 = 0.3f * std::pow(20.0f, s);
+    mHfRatio = 1.0f - 0.85f * clampTo(dampPct * 0.01f, 0.0f, 1.0f);
+    mPreDelay = (int)((0.005 + 0.02 * s) * mSampleRate);
+    mMix.set(clampTo(mixPct * 0.01f, 0.0f, 1.0f));
+    updateDecay();
+  }
+  void setEnabled(bool on) { mEnable.set(on); }
+  void snapParameters() {
+    mSizeSmooth.snap();
+    mMix.snap();
+    mEnable.snap();
+    updateDecay();
+  }
+  float decaySeconds() const { return mRt60; }
+
+  inline void process(float *x, int nch) {
+    const float fade = mEnable.next();
+    if (mEnable.idle()) {
+      if (!mCleared)
+        clear();
+      return;
+    }
+    mCleared = false;
+
+    const float size = mSizeSmooth.next();
+    if (!mSizeSmooth.settled() || size != mSizeApplied) {
+      mSizeApplied = size;
+      updateDecay();
+    }
+    float dryGain, wetGain;
+    mixGains(mMix.next(), dryGain, wetGain);
+
+    // Input: mono sum -> pre-delay -> high-pass -> diffusion.
+    float in = nch == 2 ? 0.5f * (x[0] + x[1]) : x[0];
+    mPre[(size_t)mPrePos] = in;
+    in = mPre[(size_t)((mPrePos - mPreDelay) & mPreMask)];
+    mPrePos = (mPrePos + 1) & mPreMask;
+    mInputHp += mInputHpCoef * (in - mInputHp);
+    in -= mInputHp;
+    for (int i = 0; i < kDiffusers; ++i) {
+      const float g = i < 2 ? 0.75f : 0.625f;
+      const float delayed = mAp[i][(size_t)((mApPos[i] - mApLen[i]) & mApMask[i])];
+      const float v = in + g * delayed;
+      mAp[i][(size_t)mApPos[i]] = v;
+      mApPos[i] = (mApPos[i] + 1) & mApMask[i];
+      in = delayed - g * v;
+    }
+
+    // Read the lines.
+    float out[kLines];
+    for (int i = 0; i < kLines; ++i) {
+      float delay = (float)mBase[i] * size;
+      if (i & 1) {
+        mLfoPhase[i] += mLfoInc[i];
+        if (mLfoPhase[i] > 2.0f * (float)kPi)
+          mLfoPhase[i] -= 2.0f * (float)kPi;
+        delay += mModDepth * (1.0f + std::sin(mLfoPhase[i]));
+      } else if (mSizeSmooth.settled()) {
+        delay = std::floor(delay); // unmodulated lines stay lossless
+      }
+      const float pos = (float)mLinePos[i] - delay;
+      const float fl = std::floor(pos);
+      const float f = pos - fl;
+      const int k = (int)fl;
+      const std::vector<float> &b = mLine[i];
+      out[i] = b[(size_t)(k & mLineMask[i])] * (1.0f - f) +
+               b[(size_t)((k + 1) & mLineMask[i])] * f;
+    }
+
+    // Hadamard mix (fast Walsh-Hadamard transform), normalised to unit energy.
+    float h[kLines];
+    for (int i = 0; i < kLines; ++i)
+      h[i] = out[i];
+    for (int len = 1; len < kLines; len <<= 1)
+      for (int i = 0; i < kLines; i += len << 1)
+        for (int j = i; j < i + len; ++j) {
+          const float a = h[j], b = h[j + len];
+          h[j] = a + b;
+          h[j + len] = a - b;
+        }
+
+    for (int i = 0; i < kLines; ++i) {
+      // Decay gain and high-frequency damping in one one-pole filter.
+      mDampState[i] = mDampGain[i] * h[i] * 0.35355339f +
+                      mDampPole[i] * mDampState[i];
+      const float inject = (i & 2) ? -in : in;
+      mLine[i][(size_t)mLinePos[i]] = inject + mDampState[i];
+      mLinePos[i] = (mLinePos[i] + 1) & mLineMask[i];
+    }
+
+    // Two decorrelated outputs from different sign patterns of the lines.
+    const float left = out[0] - out[1] + out[2] - out[3] + out[4] - out[5] +
+                       out[6] - out[7];
+    const float right = out[0] + out[1] - out[2] - out[3] + out[4] + out[5] -
+                        out[6] - out[7];
+    const float level = mOutputGain;
+    if (nch == 2) {
+      const float l = dryGain * x[0] + wetGain * level * left;
+      const float r = dryGain * x[1] + wetGain * level * right;
+      x[0] += fade * (l - x[0]);
+      x[1] += fade * (r - x[1]);
+    } else {
+      const float m = dryGain * x[0] + wetGain * level * 0.7071f * (left + right);
+      x[0] += fade * (m - x[0]);
+    }
+  }
+
+private:
+  static constexpr int kDiffusers = 4;
+
+  void clear() {
+    for (auto &l : mLine)
+      std::fill(l.begin(), l.end(), 0.0f);
+    for (auto &a : mAp)
+      std::fill(a.begin(), a.end(), 0.0f);
+    std::fill(mPre.begin(), mPre.end(), 0.0f);
+    std::fill(std::begin(mDampState), std::end(mDampState), 0.0f);
+    mInputHp = 0.0f;
+    mCleared = true;
+  }
+
+  void updateDecay() {
+    const double size = mSizeSmooth.value > 0.0f ? mSizeSmooth.value : 1.0;
+    double meanG2 = 0.0;
+    for (int i = 0; i < kLines; ++i) {
+      const double seconds = mBase[i] * size / mSampleRate;
+      const double gDc = std::pow(10.0, -3.0 * seconds / mRt60);
+      const double gHf = std::pow(10.0, -3.0 * seconds / (mRt60 * mHfRatio));
+      const double r = gHf / gDc;
+      const double pole = (1.0 - r) / (1.0 + r);
+      mDampPole[i] = (float)pole;
+      mDampGain[i] = (float)(gDc * (1.0 - pole));
+      meanG2 += gDc * gDc / kLines;
+    }
+    // Longer decays store more energy; compensate so Size changes the length
+    // of the tail, not how loud the reverb is.
+    mOutputGain = (float)(kWetCalibration * std::sqrt(std::max(1.0e-6, 1.0 - meanG2)));
+  }
+
+  static constexpr double kWetCalibration = 0.30;
+
+  double mSampleRate = 44100.0;
+  double mBase[kLines] = {0};
+  std::vector<float> mLine[kLines];
+  int mLineMask[kLines] = {0}, mLinePos[kLines] = {0};
+  float mLfoPhase[kLines] = {0}, mLfoInc[kLines] = {0};
+  float mDampState[kLines] = {0}, mDampGain[kLines] = {0}, mDampPole[kLines] = {0};
+  std::vector<float> mAp[kDiffusers];
+  int mApLen[kDiffusers] = {0}, mApMask[kDiffusers] = {0}, mApPos[kDiffusers] = {0};
+  std::vector<float> mPre;
+  int mPreMask = 0, mPrePos = 0, mPreDelay = 0;
+  Smoother mSizeSmooth, mMix;
+  Fade mEnable;
+  float mRt60 = 1.3f, mHfRatio = 0.6f, mSizeApplied = 0.0f;
+  float mInputHp = 0.0f, mInputHpCoef = 0.0f, mModDepth = 0.0f;
+  float mOutputGain = 0.3f;
+  bool mCleared = true;
+};
+
+// MARK: - True-peak limiter
+
+/// Look-ahead brickwall limiter with true-peak detection. The detector
+/// reconstructs the waveform between samples (4x polyphase interpolation), so
+/// peaks that only appear after D/A conversion are caught too. The gain is
+/// shaped over the look-ahead window so it has always arrived before the peak
+/// does: no overshoot, no clicks.
+class TruePeakLimiter {
+public:
+  static constexpr int kDetectorDelay = 24;
+  /// The gain is fully down this many samples before a peak and stays there
+  /// as long after it, so the samples that shape an inter-sample peak all see
+  /// the same gain.
+  static constexpr int kGuard = 2;
+  static constexpr double kMaxLookaheadMs = 5.0;
+
+  void prepare(double sampleRate) {
+    mSampleRate = sampleRate;
+    mMaxLook = (int)(kMaxLookaheadMs * 0.001 * sampleRate) + 2;
+    const int size = nextPow2(mMaxLook + kDetectorDelay + kGuard + 8);
+    for (int c = 0; c < kMaxChannels; ++c) {
+      mAudio[c].assign((size_t)size, 0.0f);
+      mHist[c].fill(0.0f);
+    }
+    mAudioMask = size - 1;
+    mQueueSize = nextPow2(mMaxLook + 2 * kGuard + 4);
+    mQueueMask = mQueueSize - 1;
+    mQueueVal.assign((size_t)mQueueSize, 1.0f);
+    mQueuePos.assign((size_t)mQueueSize, 0);
+    mBox.assign((size_t)mQueueSize, 1.0f);
+    designInterpolator();
+    mEnable.prepare(10.0, sampleRate);
+    reset();
+  }
+
+  void reset() {
+    for (int c = 0; c < kMaxChannels; ++c) {
+      std::fill(mAudio[c].begin(), mAudio[c].end(), 0.0f);
+      mHist[c].fill(0.0f);
+    }
+    std::fill(mBox.begin(), mBox.end(), 1.0f);
+    mBoxSum = (double)mLook;
+    mBoxPos = 0;
+    mHead = mTail = 0;
+    mTime = 0;
+    mEnv = 1.0f;
+    mGain = 1.0f;
+    mEnable.snap();
+  }
+
+  void setParameters(float ceilingDb, float lookaheadMs, float releaseMs) {
+    // A hair under the requested ceiling covers what the finite interpolator
+    // cannot see.
+    mCeiling = dbToLin(std::min(0.0f, ceilingDb) - 0.05f);
+    mRelease = timeCoef(releaseMs, mSampleRate);
+    const int look = clampTo((int)std::lround(lookaheadMs * 0.001 * mSampleRate),
+                             1, mMaxLook - 2);
+    if (look != mLook) {
+      mLook = look;
+      std::fill(mBox.begin(), mBox.end(), mEnv);
+      mBoxSum = (double)mEnv * mLook;
+      mHead = mTail = 0;
+    }
+  }
+  void setEnabled(bool on) { mEnable.set(on); }
+  void snapParameters() { mEnable.snap(); }
+
+  /// Delay through the limiter in samples (also when it is switched off).
+  int latency() const { return mLook - 1 + kDetectorDelay + kGuard; }
+  /// Gain reduction in dB (0 or negative).
+  float reductionDb() const {
+    return mEnable.idle() ? 0.0f : linToDb(mGain) * mEnable.value;
+  }
+
+  inline void process(float *x, int nch) {
+    const float fade = mEnable.next();
+    const int delay = latency();
+    if (mEnable.idle()) {
+      for (int c = 0; c < nch; ++c) {
+        mAudio[c][(size_t)mWrite] = x[c];
+        x[c] = mAudio[c][(size_t)((mWrite - delay) & mAudioMask)];
+      }
+      mWrite = (mWrite + 1) & mAudioMask;
+      mGain = 1.0f;
+      return;
+    }
+
+    // 1. True peak of this frame across both channels.
+    float peak = 0.0f;
+    for (int c = 0; c < nch; ++c) {
+      mAudio[c][(size_t)mWrite] = x[c];
+      auto &h = mHist[c];
+      h[(size_t)mHistPos] = x[c];
+      for (int p = 0; p < kPhases; ++p) {
+        float acc = 0.0f;
+        const float *k = mInterp[(size_t)p].data();
+        for (int t = 0; t < kTaps; ++t)
+          acc += k[t] * h[(size_t)((mHistPos - t) & kHistMask)];
+        peak = std::max(peak, std::fabs(acc));
+      }
+    }
+    mHistPos = (mHistPos + 1) & kHistMask;
+
+    // 2. Gain this peak needs, held for the look-ahead window (sliding min).
+    const float needed = peak > mCeiling ? mCeiling / peak : 1.0f;
+    while (mHead != mTail &&
+           mQueueVal[(size_t)((mTail - 1) & mQueueMask)] >= needed)
+      mTail = (mTail - 1) & mQueueMask;
+    mQueueVal[(size_t)mTail] = needed;
+    mQueuePos[(size_t)mTail] = mTime;
+    mTail = (mTail + 1) & mQueueMask;
+    while (mTime - mQueuePos[(size_t)mHead] > mLook + 2 * kGuard)
+      mHead = (mHead + 1) & mQueueMask;
+    const float held = mQueueVal[(size_t)mHead];
+    ++mTime;
+
+    // 3. Instant attack, exponential release.
+    mEnv = held < mEnv ? held : 1.0f + mRelease * (mEnv - 1.0f);
+    if (mEnv > 0.99999f && held >= 1.0f)
+      mEnv = 1.0f;
+
+    // 4. Average over the window: turns the step into a ramp that completes
+    //    exactly when the peak leaves the delay line.
+    mBoxSum += (double)mEnv - (double)mBox[(size_t)mBoxPos];
+    mBox[(size_t)mBoxPos] = mEnv;
+    mBoxPos = (mBoxPos + 1) % mLook;
+    mGain = std::min(1.0f, (float)(mBoxSum / (double)mLook));
+
+    const float g = 1.0f + fade * (mGain - 1.0f);
+    for (int c = 0; c < nch; ++c)
+      x[c] = g * mAudio[c][(size_t)((mWrite - delay) & mAudioMask)];
+    mWrite = (mWrite + 1) & mAudioMask;
+  }
+
+private:
+  static constexpr int kPhases = 4;
+  static constexpr int kTaps = 48;
+  static constexpr int kHistMask = 63;
+
+  void designInterpolator() {
+    // 193-tap Kaiser-windowed sinc, centred on tap 96 -> 24 samples of delay.
+    // Long enough to stay accurate close to Nyquist, where the largest
+    // inter-sample peaks come from.
+    const int n = kPhases * kTaps + 1;
+    const double centre = (n - 1) / 2.0, beta = 5.0;
+    auto i0 = [](double v) {
+      double sum = 1.0, term = 1.0;
+      for (int k = 1; k < 40; ++k) {
+        term *= (v / (2.0 * k)) * (v / (2.0 * k));
+        sum += term;
+      }
+      return sum;
+    };
+    for (int p = 0; p < kPhases; ++p) {
+      double sum = 0.0;
+      for (int t = 0; t < kTaps; ++t) {
+        const int idx = kPhases * t + p;
+        const double d = (idx - centre) / kPhases;
+        const double sinc = std::fabs(d) < 1.0e-9 ? 1.0 : std::sin(kPi * d) / (kPi * d);
+        const double r = (idx - centre) / centre;
+        const double w = i0(beta * std::sqrt(std::max(0.0, 1.0 - r * r))) / i0(beta);
+        mInterp[(size_t)p][(size_t)t] = (float)(sinc * w);
+        sum += sinc * w;
+      }
+      for (int t = 0; t < kTaps; ++t)
+        mInterp[(size_t)p][(size_t)t] /= (float)sum;
+    }
+  }
+
+  double mSampleRate = 44100.0;
+  std::vector<float> mAudio[kMaxChannels];
+  std::array<float, 64> mHist[kMaxChannels];
+  std::array<std::array<float, kTaps>, kPhases> mInterp;
+  std::vector<float> mQueueVal, mBox;
+  std::vector<int64_t> mQueuePos;
+  Fade mEnable;
+  int mAudioMask = 0, mWrite = 0, mHistPos = 0;
+  int mQueueSize = 0, mQueueMask = 0, mHead = 0, mTail = 0;
+  int mMaxLook = 0, mLook = 88, mBoxPos = 0;
+  int64_t mTime = 0;
+  double mBoxSum = 88.0;
+  float mCeiling = 1.0f, mRelease = 0.0f, mEnv = 1.0f, mGain = 1.0f;
+};
+
+} // namespace aiv

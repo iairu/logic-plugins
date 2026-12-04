@@ -1,3 +1,5 @@
 build
-VST_SDK
 .DS_Store
+xcuserdata/
+*.xcuserstate
+DerivedData/
