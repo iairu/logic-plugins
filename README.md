@@ -1,6 +1,6 @@
 # Logic Pro Plugins by iairu
 
-LogicAIV Alpha Release - Adjusting Vocals (Vocal Chain), inspired by Nectar 4, made with Gemini 3 Pro High and Antigravity alongside Gemini Deep Research
+LogicAIV Alpha Release - Adjusting Vocals (Vocal Chain), inspired by Nectar 4, made with Gemini 3 Pro High and Antigravity alongside Gemini Deep Research, upgraded with Claude Fable 5.2 (2026-12-04)
 
 ![LogicAIV](Screenshots/1.png)
 ![LogicAIV](Screenshots/2.png)
